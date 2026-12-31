@@ -72,14 +72,20 @@ func main() {
 					Target:     ev.TargetAddr,
 					Protocol:   ev.Protocol,
 					Action:     string(ev.Action),
+					Reason:     ev.Reason,
+					HTTPHost:   ev.HTTPHost,
 					Pinned:     ev.Pinned,
 					SNI:        ev.SNI,
 					TLSVersion: ev.TLSVersion,
 					WeakTLS:    ev.WeakTLS,
 				})
 			},
-			OnConnEnd: func(id uint64, err error) {
-				connTracker.Finish(id, err)
+			OnConnEndStats: func(id uint64, stats socks5.ConnEndStats) {
+				connTracker.FinishWithStats(id, tracker.FinishStats{
+					DurationMs: stats.Duration.Milliseconds(),
+					BytesUp:    stats.BytesUp,
+					BytesDown:  stats.BytesDown,
+				}, stats.Err)
 			},
 		},
 		OnDecision: func(ev socks5.DecisionEvent) {

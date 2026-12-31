@@ -22,7 +22,9 @@ const (
 	// DefaultDialTimeout 是连接目标或 Burp 的默认拨号超时。
 	DefaultDialTimeout = 10 * time.Second
 	// DefaultHandshakeTimeout 是与 Burp 建立 HTTP CONNECT 隧道的默认握手超时。
-	DefaultHandshakeTimeout       = 10 * time.Second
+	DefaultHandshakeTimeout = 10 * time.Second
+	// DefaultHalfCloseTimeout 限制单向 EOF 后反向数据的排空时间。
+	DefaultHalfCloseTimeout       = 30 * time.Second
 	maxConnectResponseHeaderBytes = 64 << 10
 )
 
@@ -95,14 +97,18 @@ func (f *Forwarder) SetBurpAddr(addr string) {
 
 // Direct 直接与目标 host:port 建立 TCP 连接，先写入 Peek 缓冲字节后双向透传。
 func (f *Forwarder) Direct(ctx context.Context, clientConn net.Conn, targetAddr string, peeked []byte) error {
+	_, err := f.DirectWithStats(ctx, clientConn, targetAddr, peeked)
+	return err
+}
+
+// DirectWithStats 建立直连，并返回实际转发的流量与耗时。
+func (f *Forwarder) DirectWithStats(ctx context.Context, clientConn net.Conn, targetAddr string, peeked []byte) (RelayStats, error) {
 	targetConn, err := f.DialDirect(ctx, targetAddr)
 	if err != nil {
 		_ = clientConn.Close()
-		return err
+		return RelayStats{}, err
 	}
-	defer targetConn.Close()
-
-	return Relay(ctx, clientConn, targetConn, peeked, nil)
+	return RelayWithStats(ctx, clientConn, targetConn, peeked, nil, RelayOptions{})
 }
 
 // DialDirect 建立直连，供需要先确认上游连接再应答的调用方使用。
@@ -121,14 +127,20 @@ func (f *Forwarder) Burp(ctx context.Context, clientConn net.Conn, targetAddr st
 
 // BurpAt 向本次路由所选的 Burp 地址建立 CONNECT 隧道。
 func (f *Forwarder) BurpAt(ctx context.Context, clientConn net.Conn, burpAddr, targetAddr string, peeked []byte) error {
+	_, err := f.BurpAtWithStats(ctx, clientConn, burpAddr, targetAddr, peeked)
+	return err
+}
+
+// BurpAtWithStats 只统计隧道内流量，不计入 CONNECT 握手报文。
+func (f *Forwarder) BurpAtWithStats(ctx context.Context, clientConn net.Conn, burpAddr, targetAddr string, peeked []byte) (RelayStats, error) {
 	if err := ValidateTargetAddr(targetAddr); err != nil {
 		_ = clientConn.Close()
-		return err
+		return RelayStats{}, err
 	}
 	burpConn, err := f.dialContext(ctx, "tcp", burpAddr)
 	if err != nil {
 		_ = clientConn.Close()
-		return fmt.Errorf("dial burp %s: %w", burpAddr, err)
+		return RelayStats{}, fmt.Errorf("dial burp %s: %w", burpAddr, err)
 	}
 	defer burpConn.Close()
 	stopClosing := context.AfterFunc(ctx, func() { _ = burpConn.Close() })
@@ -136,27 +148,27 @@ func (f *Forwarder) BurpAt(ctx context.Context, clientConn net.Conn, burpAddr, t
 
 	if err := burpConn.SetDeadline(time.Now().Add(f.handshakeTimeout)); err != nil {
 		_ = clientConn.Close()
-		return fmt.Errorf("set burp handshake deadline: %w", err)
+		return RelayStats{}, fmt.Errorf("set burp handshake deadline: %w", err)
 	}
 
 	connectReqRaw := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", targetAddr, targetAddr)
 	if _, err := writeAll(burpConn, []byte(connectReqRaw)); err != nil {
 		_ = clientConn.Close()
-		return fmt.Errorf("send CONNECT %s to burp %s: %w", targetAddr, burpAddr, err)
+		return RelayStats{}, fmt.Errorf("send CONNECT %s to burp %s: %w", targetAddr, burpAddr, err)
 	}
 
 	br := bufio.NewReader(io.LimitReader(burpConn, maxConnectResponseHeaderBytes))
 	if err := readConnectResponse(br); err != nil {
 		_ = clientConn.Close()
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return RelayStats{}, ctx.Err()
 		}
-		return fmt.Errorf("CONNECT %s via burp %s: %w", targetAddr, burpAddr, err)
+		return RelayStats{}, fmt.Errorf("CONNECT %s via burp %s: %w", targetAddr, burpAddr, err)
 	}
 
 	if err := burpConn.SetDeadline(time.Time{}); err != nil {
 		_ = clientConn.Close()
-		return fmt.Errorf("clear burp handshake deadline: %w", err)
+		return RelayStats{}, fmt.Errorf("clear burp handshake deadline: %w", err)
 	}
 
 	var burpBuffered []byte
@@ -164,11 +176,12 @@ func (f *Forwarder) BurpAt(ctx context.Context, clientConn net.Conn, burpAddr, t
 		burpBuffered = make([]byte, n)
 		if _, err := io.ReadFull(br, burpBuffered); err != nil {
 			_ = clientConn.Close()
-			return fmt.Errorf("drain burp buffered tunnel bytes: %w", err)
+			return RelayStats{}, fmt.Errorf("drain burp buffered tunnel bytes: %w", err)
 		}
 	}
 
-	return Relay(ctx, clientConn, burpConn, peeked, burpBuffered)
+	stopClosing()
+	return RelayWithStats(ctx, clientConn, burpConn, peeked, burpBuffered, RelayOptions{})
 }
 
 // ValidateTargetAddr 检查可作为 CONNECT authority 和 TCP 目标的地址。
@@ -243,76 +256,76 @@ func closeWriteOrConn(c net.Conn) {
 	_ = c.Close()
 }
 
+// RelayStats 是实际写入两端的应用数据字节数（含预读）和中继耗时。
+type RelayStats struct {
+	BytesUp   int64
+	BytesDown int64
+	Duration  time.Duration
+}
+
+// RelayOptions 控制半关闭后的排空时限，零值采用默认值。
+type RelayOptions struct {
+	HalfCloseTimeout time.Duration
+}
+
+var relayBufPool = sync.Pool{
+	New: func() any { return new([32 << 10]byte) },
+}
+
 // Relay 先转发双方已缓冲的字节，再双向拷贝并关闭连接。
 func Relay(ctx context.Context, clientConn, upstreamConn net.Conn, clientPeeked, upstreamPeeked []byte) error {
-	done := make(chan struct{})
-	defer close(done)
+	_, err := RelayWithStats(ctx, clientConn, upstreamConn, clientPeeked, upstreamPeeked, RelayOptions{})
+	return err
+}
 
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = clientConn.SetDeadline(time.Now())
-			_ = upstreamConn.SetDeadline(time.Now())
-			_ = clientConn.Close()
-			_ = upstreamConn.Close()
-		case <-done:
-		}
-	}()
-
-	errCh := make(chan error, 2)
-
-	// client -> upstream
-	go func() {
-		if len(clientPeeked) > 0 {
-			if _, err := writeAll(upstreamConn, clientPeeked); err != nil {
-				_ = upstreamConn.Close()
-				_ = clientConn.Close()
-				errCh <- fmt.Errorf("write peeked data to upstream: %w", err)
-				return
-			}
-		}
-		_, err := io.Copy(upstreamConn, clientConn)
-		if err != nil {
-			_ = upstreamConn.Close()
-			_ = clientConn.Close()
-		} else {
-			closeWriteOrConn(upstreamConn)
-		}
-		errCh <- err
-	}()
-
-	// upstream -> client
-	go func() {
-		if len(upstreamPeeked) > 0 {
-			if _, err := writeAll(clientConn, upstreamPeeked); err != nil {
-				_ = clientConn.Close()
-				_ = upstreamConn.Close()
-				errCh <- fmt.Errorf("write buffered data to client: %w", err)
-				return
-			}
-		}
-		_, err := io.Copy(clientConn, upstreamConn)
-		if err != nil {
-			_ = clientConn.Close()
-			_ = upstreamConn.Close()
-		} else {
-			closeWriteOrConn(clientConn)
-		}
-		errCh <- err
-	}()
-
-	err1 := <-errCh
-	err2 := <-errCh
-	_ = upstreamConn.Close()
-	_ = clientConn.Close()
-
-	if err := firstRelayError(err1, err2); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+// RelayWithStats 等待两个方向都退出后返回统计。双工传输期间不设排空超时。
+func RelayWithStats(ctx context.Context, clientConn, upstreamConn net.Conn, clientPeeked, upstreamPeeked []byte, opts RelayOptions) (RelayStats, error) {
+	start := time.Now()
+	timeout := opts.HalfCloseTimeout
+	if timeout <= 0 {
+		timeout = DefaultHalfCloseTimeout
 	}
-	return nil
+	closeBoth := func() {
+		_ = clientConn.Close()
+		_ = upstreamConn.Close()
+	}
+	stop := context.AfterFunc(ctx, closeBoth)
+	defer stop()
+	defer closeBoth()
+
+	done := make(chan error, 2)
+	pump := func(dst, src net.Conn, peeked []byte, total *int64) {
+		n, err := writeAll(dst, peeked)
+		*total = int64(n)
+		if err == nil {
+			buf := relayBufPool.Get().(*[32 << 10]byte)
+			// 隐藏 TCPConn 的 WriterTo / ReaderFrom，避免跳过池化缓冲区。
+			var copied int64
+			copied, err = io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, buf[:])
+			relayBufPool.Put(buf)
+			*total += copied
+		}
+		if err != nil {
+			closeBoth()
+		} else {
+			closeWriteOrConn(dst)
+			// 反向既可能阻塞在读，也可能阻塞在写。
+			deadline := time.Now().Add(timeout)
+			_ = dst.SetReadDeadline(deadline)
+			_ = src.SetWriteDeadline(deadline)
+		}
+		done <- err
+	}
+
+	var stats RelayStats
+	go pump(upstreamConn, clientConn, clientPeeked, &stats.BytesUp)
+	go pump(clientConn, upstreamConn, upstreamPeeked, &stats.BytesDown)
+	err := firstRelayError(<-done, <-done)
+	stats.Duration = time.Since(start)
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	return stats, err
 }
 
 func firstRelayError(errs ...error) error {

@@ -30,7 +30,8 @@ const DEFAULT_DIRECT_PORTS = [21, 22, 25, 1433, 1521, 3306, 5432, 6379, 27017];
     connections: [],
     bufferedSnapshot: null,
     paused: false,
-    capacity: 200,
+    capacity: 500,
+    stats: null,
     bypassAll: false,
     actionFilter: "ALL",
     keyword: "",
@@ -141,6 +142,7 @@ const DEFAULT_DIRECT_PORTS = [21, 22, 25, 1433, 1521, 3306, 5432, 6379, 27017];
     pauseStreamBtn: document.getElementById("pauseStreamBtn"),
     clearBtn: document.getElementById("clearBtn"),
     capacityHint: document.getElementById("capacityHint"),
+    totalSeenHint: document.getElementById("totalSeenHint"),
     connTableBody: document.getElementById("connTableBody"),
     emptyStatePanel: document.getElementById("emptyStatePanel"),
     emptyTitle: document.getElementById("emptyTitle"),
@@ -879,6 +881,8 @@ const DEFAULT_DIRECT_PORTS = [21, 22, 25, 1433, 1521, 3306, 5432, 6379, 27017];
       const hay = [
         rec.target,
         rec.sni,
+        rec.httpHost,
+        rec.reason,
         rec.protocol,
         rec.tlsVersion,
         rec.weakTLS ? "弱加密 weak" : "",
@@ -895,7 +899,156 @@ const DEFAULT_DIRECT_PORTS = [21, 22, 25, 1433, 1521, 3306, 5432, 6379, 27017];
     return true;
   }
 
+  const rowMap = new Map();
+  let pendingRender = 0;
+
+  function span(className, text) {
+    const el = document.createElement("span");
+    el.className = className;
+    if (text) el.textContent = text;
+    return el;
+  }
+
+  function targetContent(rec) {
+    const { host, port } = splitTargetHostPort(rec.target);
+    const name = (rec.sni || rec.httpHost || "").trim();
+    const label = rec.sni ? "SNI" : "Host";
+    const separate = name && name.toLowerCase() !== host.toLowerCase();
+    const top = span(separate ? "target-sni-row" : "target-wrap");
+    if (separate) {
+      top.dataset.copy = name;
+      top.title = label + " " + name + "（点击复制域名）";
+      top.append(span("target-host", name), span("sni-tag", label));
+      const raw = span("target-raw-sub", rec.target);
+      raw.dataset.copy = rec.target;
+      raw.title = rec.target + "（点击复制地址）";
+      const stack = document.createElement("div");
+      stack.className = "target-stack";
+      stack.append(top, raw);
+      return stack;
+    }
+    const displayHost = name || host || "-";
+    top.dataset.copy = rec.target;
+    top.title = rec.target + "（点击复制）";
+    top.append(span("target-host", displayHost.includes(":") && port ? "[" + displayHost + "]" : displayHost));
+    if (port) top.append(span("target-port", ":" + port));
+    if (name) top.append(span("sni-tag", label));
+    return top;
+  }
+
+  function protocolContent(rec) {
+    const wrap = span("proto-wrap");
+    wrap.append(span("proto-pill", rec.protocol || "-"));
+    if (rec.tlsVersion) {
+      const version = span("tls-ver-pill" + (rec.weakTLS ? " weak" : ""),
+        rec.tlsVersion + (rec.weakTLS ? " (弱加密)" : ""));
+      version.title = (rec.weakTLS ? "客户端仅声明支持旧版弱加密协议 " : "客户端声明最高版本 ") + rec.tlsVersion;
+      wrap.append(version);
+    }
+    return wrap;
+  }
+
+  function actionContent(rec) {
+    const wrap = span("action-indicator");
+    const cls = rec.action === "Burp" ? "burp" : rec.action === "Direct" ? "direct" : "rejected";
+    wrap.append(span("action-dot " + cls), span("", rec.action || "-"));
+    if (rec.pinned) {
+      const badge = span("pin-badge", "覆盖");
+      badge.title = "此连接由手动目标覆盖规则决定";
+      wrap.append(badge);
+    }
+    return wrap;
+  }
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + " KiB";
+    if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + " MiB";
+    return (bytes / 1024 ** 3).toFixed(1) + " GiB";
+  }
+
+  function updateTransfer(el, rec) {
+    if (rec.status === "Active" && !rec.durationMs && !rec.bytesUp && !rec.bytesDown) {
+      el.textContent = "";
+      el.title = "";
+      return;
+    }
+    const ms = rec.durationMs || 0;
+    const up = rec.bytesUp || 0;
+    const down = rec.bytesDown || 0;
+    const duration = ms >= 1000 ? (ms / 1000).toFixed(2) + " s" : ms + " ms";
+    el.textContent = duration + " · ↑" + formatBytes(up) + " ↓" + formatBytes(down);
+    el.title = "耗时 " + ms + " ms，上行 " + up + " B，下行 " + down + " B";
+  }
+
+  function createRow(id) {
+    const tr = document.createElement("tr");
+    tr.dataset.id = id;
+    for (const column of ["time", "target", "proto", "action", "status", "ops"]) {
+      tr.insertCell().className = "col-" + column;
+    }
+    const status = span("status-label");
+    const error = span("status-err-detail");
+    const transfer = span("transfer-detail");
+    const wrap = span("status-wrap");
+    wrap.append(status, error);
+    tr.cells[4].append(wrap, transfer);
+    return { tr, sig: {}, status, error, transfer };
+  }
+
+  // 按单元格记录指纹，状态更新不触碰仍在使用的按钮或错误文本节点。
+  function changed(sig, key, fields) {
+    const value = JSON.stringify(fields);
+    if (sig[key] === value) return false;
+    sig[key] = value;
+    return true;
+  }
+
+  function updateRow(row, rec) {
+    const { tr, sig, status, error, transfer } = row;
+    const cells = tr.cells;
+    if (changed(sig, "time", rec.timestamp)) {
+      cells[0].textContent = formatTime(rec.timestamp);
+      cells[0].title = rec.timestamp || "";
+    }
+    if (changed(sig, "target", [rec.target, rec.sni, rec.httpHost])) {
+      cells[1].replaceChildren(targetContent(rec));
+    }
+    if (changed(sig, "proto", [rec.protocol, rec.tlsVersion, rec.weakTLS])) {
+      cells[2].replaceChildren(protocolContent(rec));
+    }
+    if (changed(sig, "action", [rec.action, rec.pinned, rec.reason])) {
+      cells[3].replaceChildren(actionContent(rec));
+      cells[3].title = rec.reason ? "路由原因 " + rec.reason : "";
+    }
+    if (changed(sig, "status", rec.status)) {
+      status.className = "status-label" + (rec.status === "Active" ? " active" : rec.status === "Error" ? " error" : "");
+      status.textContent = rec.status || "Closed";
+    }
+    if (changed(sig, "error", rec.error)) {
+      error.textContent = error.title = rec.error || "";
+    }
+    if (changed(sig, "transfer", [rec.status, rec.durationMs, rec.bytesUp, rec.bytesDown])) {
+      updateTransfer(transfer, rec);
+    }
+    const match = overridesCtrl.findMatch(rec.target);
+    const protectedRoute = rec.protocol === "Loopback" || rec.action === "Rejected";
+    if (changed(sig, "ops", [rec.target, protectedRoute, match?.rule.target, match?.rule.action])) {
+      cells[5].replaceChildren(overridesCtrl.createRowControls(rec, match));
+    }
+  }
+
   function renderConnections() {
+    // 按下与释放之间延后插行，避免同一屏幕坐标下的操作目标发生变化。
+    if (els.connTableBody.matches(":active")) {
+      if (!pendingRender) {
+        pendingRender = requestAnimationFrame(() => {
+          pendingRender = 0;
+          renderConnections();
+        });
+      }
+      return;
+    }
     const all = state.connections;
     let burpCount = 0;
     let directCount = 0;
@@ -905,202 +1058,42 @@ const DEFAULT_DIRECT_PORTS = [21, 22, 25, 1433, 1521, 3306, 5432, 6379, 27017];
       else if (rec.action === "Direct") directCount++;
       if (isErrorRecord(rec)) errCount++;
     }
-
     els.countAll.textContent = String(all.length);
     els.countBurp.textContent = String(burpCount);
     els.countDirect.textContent = String(directCount);
     els.countError.textContent = String(errCount);
     els.capacityHint.textContent = all.length + " / " + state.capacity;
+    els.totalSeenHint.textContent = "累计 " + (state.stats?.totalSeen ?? all.length);
 
     const filtered = all.filter(matchesFilter);
-    if (filtered.length === 0) {
-      els.connTableBody.replaceChildren();
-      els.emptyStatePanel.classList.remove("hidden");
-      if (all.length === 0) {
-        els.emptyTitle.textContent = "暂无连接记录";
-        els.emptyDesc.classList.remove("hidden");
-        els.resetFilterBtn.classList.add("hidden");
-      } else {
-        els.emptyTitle.textContent = "未找到匹配的连接";
-        els.emptyDesc.classList.add("hidden");
-        els.resetFilterBtn.classList.remove("hidden");
+    const visible = new Set(filtered.map((rec) => rec.id));
+    for (const [id, row] of rowMap) {
+      if (!visible.has(id)) {
+        row.tr.remove();
+        rowMap.delete(id);
       }
+    }
+
+    els.emptyStatePanel.classList.toggle("hidden", filtered.length > 0);
+    if (filtered.length === 0) {
+      els.emptyTitle.textContent = all.length ? "未找到匹配的连接" : "暂无连接记录";
+      els.emptyDesc.classList.toggle("hidden", all.length > 0);
+      els.resetFilterBtn.classList.toggle("hidden", all.length === 0);
       return;
     }
 
-    els.emptyStatePanel.classList.add("hidden");
-    const frag = document.createDocumentFragment();
-
+    // 快照已按 ID 倒序。按游标插入新行，保留顺序未变的行和文本选区。
+    let next = els.connTableBody.firstElementChild;
     for (const rec of filtered) {
-      const tr = document.createElement("tr");
-
-      // 1. 时间
-      const tdTime = document.createElement("td");
-      tdTime.className = "col-time";
-      tdTime.textContent = formatTime(rec.timestamp);
-      tdTime.title = rec.timestamp || "";
-
-      // 2. 目标 IP:端口 / SNI
-      const tdTarget = document.createElement("td");
-      tdTarget.className = "col-target";
-      const parts = splitTargetHostPort(rec.target);
-      const rawHost = parts.host || "-";
-      const sni = (rec.sni || "").trim();
-
-      if (sni && sni.toLowerCase() !== rawHost.toLowerCase()) {
-        const stack = document.createElement("div");
-        stack.className = "target-stack";
-
-        const sniRow = document.createElement("span");
-        sniRow.className = "target-sni-row";
-        sniRow.title = "SNI: " + sni + "（点击复制域名）";
-        const sniHost = document.createElement("span");
-        sniHost.className = "target-host";
-        sniHost.textContent = sni;
-        const sniTag = document.createElement("span");
-        sniTag.className = "sni-tag";
-        sniTag.textContent = "SNI";
-        sniRow.appendChild(sniHost);
-        sniRow.appendChild(sniTag);
-        sniRow.addEventListener("click", async function () {
-          if (await copyText(sni)) {
-            showToast("已复制域名 " + sni, false);
-          }
-        });
-
-        const rawRow = document.createElement("span");
-        rawRow.className = "target-raw-sub";
-        rawRow.textContent = rec.target || "-";
-        rawRow.title = (rec.target || "") + "（点击复制 IP:端口）";
-        rawRow.addEventListener("click", async function () {
-          if (rec.target && (await copyText(rec.target))) {
-            showToast("已复制 " + rec.target, false);
-          }
-        });
-
-        stack.appendChild(sniRow);
-        stack.appendChild(rawRow);
-        tdTarget.appendChild(stack);
-      } else {
-        const targetWrap = document.createElement("span");
-        targetWrap.className = "target-wrap";
-        targetWrap.title = (rec.target || "") + "（点击复制）";
-        const hostSpan = document.createElement("span");
-        hostSpan.className = "target-host";
-        const displayHost = sni || rawHost;
-        hostSpan.textContent = displayHost.includes(":") && parts.port ? "[" + displayHost + "]" : displayHost;
-        targetWrap.appendChild(hostSpan);
-        if (parts.port) {
-          const portSpan = document.createElement("span");
-          portSpan.className = "target-port";
-          portSpan.textContent = ":" + parts.port;
-          targetWrap.appendChild(portSpan);
-        }
-        if (sni) {
-          const sniTag = document.createElement("span");
-          sniTag.className = "sni-tag";
-          sniTag.textContent = "SNI";
-          targetWrap.appendChild(sniTag);
-        }
-        targetWrap.addEventListener("click", async function () {
-          if (rec.target && (await copyText(rec.target))) {
-            showToast("已复制 " + rec.target, false);
-          }
-        });
-        tdTarget.appendChild(targetWrap);
+      let row = rowMap.get(rec.id);
+      if (!row) {
+        row = createRow(rec.id);
+        rowMap.set(rec.id, row);
       }
-
-      // 3. 识别协议 & TLS 版本
-      const tdProto = document.createElement("td");
-      tdProto.className = "col-proto";
-      const protoWrap = document.createElement("div");
-      protoWrap.className = "proto-wrap";
-      const protoSpan = document.createElement("span");
-      protoSpan.className = "proto-pill";
-      protoSpan.textContent = rec.protocol || "-";
-      protoWrap.appendChild(protoSpan);
-
-      if (rec.tlsVersion) {
-        const verSpan = document.createElement("span");
-        verSpan.className = "tls-ver-pill" + (rec.weakTLS ? " weak" : "");
-        verSpan.textContent = rec.weakTLS
-          ? rec.tlsVersion + " (弱加密)"
-          : rec.tlsVersion;
-        verSpan.title = rec.weakTLS
-          ? "客户端仅声明支持旧版弱加密协议 " + rec.tlsVersion
-          : "客户端声明最高版本 " + rec.tlsVersion;
-        protoWrap.appendChild(verSpan);
-      }
-      tdProto.appendChild(protoWrap);
-
-      // 4. 路由动作
-      const tdAction = document.createElement("td");
-      tdAction.className = "col-action";
-      const actWrap = document.createElement("span");
-      actWrap.className = "action-indicator";
-      const actDot = document.createElement("span");
-      const dotCls =
-        rec.action === "Burp"
-          ? "burp"
-          : rec.action === "Direct"
-          ? "direct"
-          : "rejected";
-      actDot.className = "action-dot " + dotCls;
-      const actText = document.createElement("span");
-      actText.textContent = rec.action || "-";
-      actWrap.appendChild(actDot);
-      actWrap.appendChild(actText);
-      if (rec.pinned) {
-        const pinBadge = document.createElement("span");
-        pinBadge.className = "pin-badge";
-        pinBadge.textContent = "覆盖";
-        pinBadge.title = "此连接由手动目标覆盖规则决定";
-        actWrap.appendChild(pinBadge);
-      }
-      tdAction.appendChild(actWrap);
-
-      // 5. 状态 / 错误信息
-      const tdStatus = document.createElement("td");
-      tdStatus.className = "col-status";
-      const stWrap = document.createElement("div");
-      stWrap.className = "status-wrap";
-      const stLabel = document.createElement("span");
-      if (rec.status === "Active") {
-        stLabel.className = "status-label active";
-        stLabel.textContent = "Active";
-      } else if (rec.status === "Error") {
-        stLabel.className = "status-label error";
-        stLabel.textContent = "Error";
-      } else {
-        stLabel.className = "status-label";
-        stLabel.textContent = rec.status || "Closed";
-      }
-      stWrap.appendChild(stLabel);
-
-      if (rec.error) {
-        const errDetail = document.createElement("span");
-        errDetail.className = "status-err-detail";
-        errDetail.textContent = rec.error;
-        errDetail.title = rec.error;
-        stWrap.appendChild(errDetail);
-      }
-      tdStatus.appendChild(stWrap);
-
-      // 6. 操作列（一键覆盖路由）
-      const tdOps = document.createElement("td");
-      tdOps.className = "col-ops";
-      tdOps.appendChild(overridesCtrl.createRowControls(rec));
-
-      tr.appendChild(tdTime);
-      tr.appendChild(tdTarget);
-      tr.appendChild(tdProto);
-      tr.appendChild(tdAction);
-      tr.appendChild(tdStatus);
-      tr.appendChild(tdOps);
-      frag.appendChild(tr);
+      updateRow(row, rec);
+      if (row.tr !== next) els.connTableBody.insertBefore(row.tr, next);
+      next = row.tr.nextElementSibling;
     }
-
-    els.connTableBody.replaceChildren(frag);
   }
 
   function applySnapshot(data) {
@@ -1110,6 +1103,7 @@ const DEFAULT_DIRECT_PORTS = [21, 22, 25, 1433, 1521, 3306, 5432, 6379, 27017];
       return;
     }
     state.connections = Array.isArray(data.connections) ? data.connections : [];
+    state.stats = data.stats || null;
     if (data.capacity) state.capacity = data.capacity;
     renderConnections();
   }
@@ -1137,6 +1131,22 @@ const DEFAULT_DIRECT_PORTS = [21, 22, 25, 1433, 1521, 3306, 5432, 6379, 27017];
     }
   }
 
+  function parseConnectionEvent(frame) {
+    let type = "";
+    const data = [];
+    for (const line of frame.split(/\r?\n/)) {
+      if (line.startsWith("event:")) type = line.slice(6).trim();
+      if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+    }
+    if (type !== "connections" || !data.length) return null;
+    try {
+      const snapshot = JSON.parse(data.join("\n"));
+      return Array.isArray(snapshot?.connections) ? snapshot : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function connectStream() {
     if (typeof window.ReadableStream === "undefined" || typeof window.TextDecoder === "undefined") {
       startFallbackPolling();
@@ -1152,24 +1162,21 @@ const DEFAULT_DIRECT_PORTS = [21, 22, 25, 1433, 1521, 3306, 5432, 6379, 27017];
       if (!resp.ok || !resp.body) throw new Error("连接流不可用");
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
-      const prefix = "event: connections\ndata: ";
       let buffer = "";
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
-          let boundary = buffer.indexOf("\n\n");
-          while (boundary !== -1) {
-            const event = buffer.slice(0, boundary);
-            buffer = buffer.slice(boundary + 2);
-            if (event.startsWith(prefix)) {
-              applySnapshot(JSON.parse(event.slice(prefix.length)));
-              stopFallbackPolling();
-              els.syncDot.className = "dot online";
-              els.syncText.textContent = "SSE 实时连接";
-            }
-            boundary = buffer.indexOf("\n\n");
+          let boundary;
+          while ((boundary = /\r?\n\r?\n/.exec(buffer)) !== null) {
+            const snapshot = parseConnectionEvent(buffer.slice(0, boundary.index));
+            buffer = buffer.slice(boundary.index + boundary[0].length);
+            if (!snapshot) continue;
+            applySnapshot(snapshot);
+            stopFallbackPolling();
+            els.syncDot.className = "dot online";
+            els.syncText.textContent = "SSE 实时连接";
           }
         }
       } finally {
@@ -1349,6 +1356,19 @@ const DEFAULT_DIRECT_PORTS = [21, 22, 25, 1433, 1521, 3306, 5432, 6379, 27017];
     }
   });
 
+  els.connTableBody.addEventListener("click", async function (event) {
+    const control = event.target.closest("[data-copy], [data-action]");
+    if (!control || !els.connTableBody.contains(control)) return;
+    const { copy, action, target } = control.dataset;
+    if (copy) {
+      if (await copyText(copy)) showToast("已复制 " + copy, false);
+    } else if (action === "cancel") {
+      await overridesCtrl.deleteOverride(target);
+    } else if (action === "Direct" || action === "Burp") {
+      await overridesCtrl.setOverride(target, action);
+    }
+  });
+
   // Table Filters & Search
   for (const tab of els.filterTabs) {
     tab.addEventListener("click", function () {
@@ -1397,6 +1417,7 @@ const DEFAULT_DIRECT_PORTS = [21, 22, 25, 1433, 1521, 3306, 5432, 6379, 27017];
       const resp = await apiFetch("/api/connections/clear", { method: "POST" });
       if (resp.ok) {
         state.connections = [];
+        state.stats = null;
         state.bufferedSnapshot = null;
         renderConnections();
       }

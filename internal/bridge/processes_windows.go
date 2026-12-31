@@ -136,7 +136,7 @@ func queryProcessImagePath(pid uint32) string {
 	return syscall.UTF16ToString(buf[:size])
 }
 
-func cachedExecutableDescription(exePath string) string {
+func cachedExecutableDescription(ctx context.Context, exePath string) string {
 	if exePath == "" {
 		return ""
 	}
@@ -149,7 +149,10 @@ func cachedExecutableDescription(exePath string) string {
 	}
 	descCacheMu.Unlock()
 
-	desc := readPEFileDescription(exePath)
+	desc := readPEFileDescription(ctx, exePath)
+	if ctx.Err() != nil {
+		return ""
+	}
 
 	descCacheMu.Lock()
 	if len(descCache) >= 512 {
@@ -160,7 +163,7 @@ func cachedExecutableDescription(exePath string) string {
 	return desc
 }
 
-func readPEFileDescription(exePath string) string {
+func readPEFileDescription(ctx context.Context, exePath string) string {
 	pathPtr, err := syscall.UTF16PtrFromString(exePath)
 	if err != nil {
 		return ""
@@ -170,7 +173,7 @@ func readPEFileDescription(exePath string) string {
 		uintptr(unsafe.Pointer(pathPtr)),
 		uintptr(unsafe.Pointer(&handle)),
 	)
-	if verSize == 0 || verSize > 4*1024*1024 {
+	if ctx.Err() != nil || verSize == 0 || verSize > 4*1024*1024 {
 		return ""
 	}
 
@@ -190,6 +193,9 @@ func readPEFileDescription(exePath string) string {
 
 	for _, field := range []string{"FileDescription", "ProductName"} {
 		for _, code := range langCodes {
+			if ctx.Err() != nil {
+				return ""
+			}
 			val := queryVersionString(verData, fmt.Sprintf(`\StringFileInfo\%s\%s`, code, field))
 			val = strings.TrimSpace(val)
 			if val == "" {
@@ -396,11 +402,17 @@ func listRunningProcessDetailsPlatform(ctx context.Context) ([]ProcessInfo, erro
 	if err != nil {
 		// 极端受限环境下退回 tasklist 文本解析
 		names, fbErr := ListRunningProcesses(ctx)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if fbErr != nil {
 			return nil, fmt.Errorf("CreateToolhelp32Snapshot: %w", err)
 		}
 		items := make([]ProcessInfo, 0, len(names))
 		for _, n := range names {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			items = append(items, ProcessInfo{Name: n, SampleTargets: []string{}})
 		}
 		SortProcessDetails(items)
@@ -427,6 +439,9 @@ func listRunningProcessDetailsPlatform(ctx context.Context) ([]ProcessInfo, erro
 	}
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		name := strings.TrimSpace(syscall.UTF16ToString(pe.ExeFile[:]))
 		if shouldIncludeProcessName(name, selfExe) {
 			lower := strings.ToLower(name)
@@ -456,9 +471,15 @@ func listRunningProcessDetailsPlatform(ctx context.Context) ([]ProcessInfo, erro
 	}
 
 	// 紧贴进程快照采集活跃 TCP 连接表；若在快照间隙有新拉起的后台子进程已建立外联，即时按 PID 反查进程名补齐。
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	conns := collectActiveTCPConnections()
 	checkedMissingPID := make(map[uint32]struct{})
 	for _, c := range conns {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if c.PID == 0 || !IsOutboundTCPTarget(c.RemoteIP, c.RemotePort, c.State) {
 			continue
 		}
@@ -491,7 +512,10 @@ func listRunningProcessDetailsPlatform(ctx context.Context) ([]ProcessInfo, erro
 
 	items := make([]ProcessInfo, 0, len(grouped))
 	for _, agg := range grouped {
-		desc := cachedExecutableDescription(agg.exePath)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		desc := cachedExecutableDescription(ctx, agg.exePath)
 		items = append(items, ProcessInfo{
 			Name:          agg.name,
 			Description:   desc,
@@ -501,6 +525,9 @@ func listRunningProcessDetailsPlatform(ctx context.Context) ([]ProcessInfo, erro
 		})
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	AggregateActiveConnections(items, pidToName, conns)
 	return items, nil
 }

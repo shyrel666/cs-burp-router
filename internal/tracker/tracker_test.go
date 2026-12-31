@@ -138,6 +138,7 @@ func TestTrackerConcurrentReadWriteRace(t *testing.T) {
 					Protocol:   ProtoTLS,
 					Action:     ActionBurp,
 				})
+				tr.UpdateMeta(id, MetaPatch{SNI: "host.local"})
 				if i%3 == 0 {
 					tr.Finish(id, errors.New("mock err"))
 				} else {
@@ -156,7 +157,10 @@ func TestTrackerConcurrentReadWriteRace(t *testing.T) {
 			defer unsub()
 			for i := 0; i < 80; i++ {
 				_ = tr.Len()
-				snapshot := tr.List()
+				snapshot, stats := tr.Snapshot()
+				if stats.Active < 0 || stats.TotalSeen != stats.BurpTotal || stats.ErrorTotal > stats.TotalSeen {
+					t.Errorf("inconsistent stats: %+v", stats)
+				}
 				if len(snapshot) > 50 {
 					t.Errorf("ring buffer exceeded capacity 50: got %d", len(snapshot))
 				}
@@ -174,5 +178,67 @@ func TestTrackerConcurrentReadWriteRace(t *testing.T) {
 	wg.Wait()
 	if tr.Len() > 50 {
 		t.Fatalf("final Len %d exceeds capacity 50", tr.Len())
+	}
+}
+
+func TestTrackerCumulativeStats(t *testing.T) {
+	tr := New(0)
+	if tr.Capacity() != 500 {
+		t.Fatalf("default capacity: %d", tr.Capacity())
+	}
+	first := tr.Start(StartEntry{Action: ActionDirect})
+	for i := 0; i < 501; i++ {
+		id := tr.Start(StartEntry{Action: ActionBurp})
+		tr.Finish(id, nil)
+	}
+	want := Stats{TotalSeen: 502, Active: 1, DirectTotal: 1, BurpTotal: 501}
+	if tr.Len() != 500 || tr.Stats() != want {
+		t.Fatalf("after eviction: %+v", tr.Stats())
+	}
+	tr.UpdateMeta(first, MetaPatch{Protocol: ProtoHTTP, HTTPHost: "evicted"})
+	tr.Finish(first, errors.New("late error"))
+	tr.Finish(first, errors.New("duplicate"))
+	want.Active = 0
+	want.ErrorTotal = 1
+	if tr.Stats() != want || len(tr.byID) != 500 {
+		t.Fatalf("late finish: %+v, ids=%d", tr.Stats(), len(tr.byID))
+	}
+	for _, rec := range tr.List() {
+		if rec.Status != StatusClosed || rec.HTTPHost != "" {
+			t.Fatalf("corrupted slot: %+v", rec)
+		}
+	}
+	id := tr.Start(StartEntry{Action: ActionRejected})
+	tr.Clear()
+	tr.Finish(id, errors.New("cleared"))
+	if tr.Stats() != (Stats{}) {
+		t.Fatalf("Clear: %+v", tr.Stats())
+	}
+}
+
+func TestTrackerMetaAndFinishStats(t *testing.T) {
+	tr := New(1)
+	id := tr.Start(StartEntry{Reason: "peek-http", HTTPHost: "host", BytesUp: 2, BytesDown: 3, DurationMs: 1})
+	if rec := tr.List()[0]; rec.Reason != "peek-http" || rec.HTTPHost != "host" || rec.DurationMs != 1 || rec.BytesUp != 2 || rec.BytesDown != 3 {
+		t.Fatalf("initial record: %+v", rec)
+	}
+	ch, unsubscribe := tr.Subscribe()
+	defer unsubscribe()
+	tr.UpdateMeta(id, MetaPatch{Protocol: ProtoTLS, SNI: "secure", TLSVersion: "TLS 1.0", WeakTLS: true})
+	select {
+	case <-ch:
+	default:
+		t.Fatal("missing metadata notification")
+	}
+	tr.UpdateMeta(id, MetaPatch{HTTPHost: "updated"})
+	tr.FinishWithStats(id, FinishStats{DurationMs: 12, BytesUp: 42, BytesDown: 76}, errors.New("relay error"))
+	tr.Finish(id, nil)
+	rec := tr.List()[0]
+	if rec.Protocol != ProtoTLS || rec.SNI != "secure" || rec.TLSVersion != "TLS 1.0" || !rec.WeakTLS || rec.HTTPHost != "updated" ||
+		rec.Reason != "peek-http" || rec.DurationMs != 12 || rec.BytesUp != 42 || rec.BytesDown != 76 || rec.Error != "relay error" || rec.Status != StatusError {
+		t.Fatalf("final record: %+v", rec)
+	}
+	if tr.Stats() != (Stats{TotalSeen: 1, ErrorTotal: 1}) {
+		t.Fatalf("duplicate finish: %+v", tr.Stats())
 	}
 }

@@ -195,7 +195,7 @@ export function createOverridesController({ apiFetch, showToast, onChanged, els 
     }
   }
 
-  function createRowControls(rec) {
+  function createRowControls(rec, matched = findMatch(rec?.target)) {
     const wrap = document.createElement("div");
     wrap.className = "ops-wrap";
 
@@ -215,7 +215,6 @@ export function createOverridesController({ apiFetch, showToast, onChanged, els 
       return wrap;
     }
 
-    const matched = findMatch(rec.target);
     if (matched) {
       const rule = matched.rule;
       const isBurp = rule.action === "Burp";
@@ -229,9 +228,8 @@ export function createOverridesController({ apiFetch, showToast, onChanged, els 
       cancelBtn.className = "op-btn clear";
       cancelBtn.textContent = "取消覆盖";
       cancelBtn.title = "移除覆盖规则 " + rule.target;
-      cancelBtn.addEventListener("click", function () {
-        deleteOverride(rule.target);
-      });
+      cancelBtn.dataset.action = "cancel";
+      cancelBtn.dataset.target = rule.target;
 
       wrap.appendChild(tag);
       wrap.appendChild(cancelBtn);
@@ -243,18 +241,16 @@ export function createOverridesController({ apiFetch, showToast, onChanged, els 
     directBtn.className = "op-btn direct";
     directBtn.textContent = "强制直连";
     directBtn.title = "将 " + rec.target + " 设为强制直连（跳过 200ms 窥探）";
-    directBtn.addEventListener("click", function () {
-      setOverride(rec.target, "Direct");
-    });
+    directBtn.dataset.action = "Direct";
+    directBtn.dataset.target = rec.target;
 
     const burpBtn = document.createElement("button");
     burpBtn.type = "button";
     burpBtn.className = "op-btn burp";
     burpBtn.textContent = "强制进 Burp";
     burpBtn.title = "将 " + rec.target + " 强制转发至 Burp（突破端口白名单）";
-    burpBtn.addEventListener("click", function () {
-      setOverride(rec.target, "Burp");
-    });
+    burpBtn.dataset.action = "Burp";
+    burpBtn.dataset.target = rec.target;
 
     wrap.appendChild(directBtn);
     wrap.appendChild(burpBtn);

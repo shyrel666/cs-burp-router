@@ -668,3 +668,145 @@ func TestLoopbackExclusionAndProtocolErrors(t *testing.T) {
 		t.Fatalf("expected BIND 0x02 error to be logged, got: %q", logBuf.String())
 	}
 }
+
+func TestEmptyEOFSkipsDialAndTracking(t *testing.T) {
+	var dials, starts atomic.Int32
+	srv := startTestSOCKS5Server(t, Config{
+		Forwarder: forwarder.New(forwarder.Config{DialContext: func(context.Context, string, string) (net.Conn, error) {
+			dials.Add(1)
+			return nil, syscall.ECONNREFUSED
+		}}),
+		Hooks: LifecycleHooks{OnConnStart: func(ConnStartEvent) uint64 { starts.Add(1); return 1 }},
+	})
+	if srv.maxConns != 1024 {
+		t.Fatalf("default max conns: %d", srv.maxConns)
+	}
+	client, rep := socks5ConnectClient(t, srv.Addr(), atypIPv4, "192.0.2.1", 80)
+	defer client.Close()
+	if rep != repSuccess {
+		t.Fatalf("reply %d", rep)
+	}
+	if err := client.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	client.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := client.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("expected EOF, got %v", err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if dials.Load() != 0 || starts.Load() != 0 {
+		t.Fatalf("empty EOF: dials=%d starts=%d", dials.Load(), starts.Load())
+	}
+}
+
+func TestMaxConnsRejectsAndRecovers(t *testing.T) {
+	var logs syncBuffer
+	srv := startTestSOCKS5Server(t, Config{MaxConns: 1, Logger: log.New(&logs, "", 0),
+		Detector: detector.New(detector.Config{PeekTimeout: 3 * time.Second})})
+	first, rep := socks5ConnectClient(t, srv.Addr(), atypIPv4, "192.0.2.1", 80)
+	defer first.Close()
+	if rep != repSuccess {
+		t.Fatalf("first reply %d", rep)
+	}
+	second, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	second.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = second.Read(make([]byte, 1))
+	if e, ok := err.(net.Error); err == nil || (ok && e.Timeout()) || !strings.Contains(logs.String(), "MaxConns=1") {
+		t.Fatalf("excess client: %v logs=%s", err, logs.String())
+	}
+	first.Close()
+	deadline := time.Now().Add(time.Second)
+	for {
+		srv.mu.RLock()
+		active := len(srv.conns)
+		srv.mu.RUnlock()
+		if active == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("connection slot not released")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	third, rep := socks5ConnectClient(t, srv.Addr(), atypIPv4, "192.0.2.1", 80)
+	defer third.Close()
+	if rep != repSuccess {
+		t.Fatalf("after release reply %d", rep)
+	}
+}
+
+func TestConnStatsAndHTTPHost(t *testing.T) {
+	const request = "GET / HTTP/1.1\r\nHost: API.Example.Test:80\r\n\r\n"
+	const response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+	burp := startMockBurp(t, []byte(response))
+	started := make(chan ConnStartEvent, 1)
+	decision := make(chan DecisionEvent, 1)
+	ended := make(chan ConnEndStats, 1)
+	legacy := make(chan uint64, 1)
+	srv := startTestSOCKS5Server(t, Config{
+		Forwarder:  forwarder.New(forwarder.Config{BurpAddr: burp.Addr()}),
+		OnDecision: func(ev DecisionEvent) { decision <- ev },
+		Hooks: LifecycleHooks{
+			OnConnStart: func(ev ConnStartEvent) uint64 { started <- ev; return 42 },
+			OnConnEndStats: func(id uint64, stats ConnEndStats) {
+				if id != 42 {
+					t.Errorf("stats id = %d", id)
+				}
+				ended <- stats
+			},
+			OnConnEnd: func(id uint64, err error) {
+				if err != nil {
+					t.Errorf("end err = %v", err)
+				}
+				legacy <- id
+			},
+		},
+	})
+	client, rep := socks5ConnectClient(t, srv.Addr(), atypIPv4, "192.0.2.1", 80)
+	defer client.Close()
+	if rep != repSuccess {
+		t.Fatalf("reply %d", rep)
+	}
+	client.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(client, request); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-started:
+		d := <-decision
+		if ev.Reason != "peek-http" || ev.HTTPHost != "api.example.test" || d.Reason != ev.Reason || d.HTTPHost != ev.HTTPHost {
+			t.Fatalf("start=%+v decision=%+v", ev, d)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no start event")
+	}
+	time.Sleep(10 * time.Millisecond)
+	if err := client.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(client); err != nil || string(got) != response {
+		t.Fatalf("reply %q, %v", got, err)
+	}
+	select {
+	case id := <-legacy:
+		if id != 42 {
+			t.Fatalf("legacy id = %d", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no legacy end event")
+	}
+	select {
+	case stats := <-ended:
+		if stats.Err != nil || stats.Duration <= 0 || stats.BytesUp != int64(len(request)) || stats.BytesDown != int64(len(response)) {
+			t.Fatalf("stats=%+v", stats)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no end stats")
+	}
+}

@@ -240,7 +240,7 @@ func TestManagerLifecycleDuplicateStartRestartAndLogs(t *testing.T) {
 
 	mockRunner := func(binaryPath string, args []string) (ManagedProcess, error) {
 		// 启动瞬间验证临时 .pbprofile 文件已写入磁盘且内容合法
-		if len(args) != 4 || args[0] != "--profile" || args[2] != "--verbose" || args[3] != "3" {
+		if len(args) != 4 || args[0] != "--profile" || args[2] != "--verbose" || args[3] != "1" {
 			return nil, fmt.Errorf("unexpected CLI args: %v", args)
 		}
 		if _, err := os.Stat(args[1]); err != nil {
@@ -386,6 +386,14 @@ func TestWindowsDefaultRunnerRequiresAdminBeforeChangingState(t *testing.T) {
 }
 
 func TestManagerWaitsForReadinessAndShutsDownPermanently(t *testing.T) {
+	for _, line := range []string{"[LOG]  ProxyBridge started", "[log] ProxyBridge started", "[log] PROXYBRIDGE\tIs    RUNNING. Press Ctrl+C to stop."} {
+		t.Run(line, func(t *testing.T) {
+			testManagerReadiness(t, line)
+		})
+	}
+}
+
+func testManagerReadiness(t *testing.T, line string) {
 	p := newMockManagedProcess(123, false)
 	mgr := NewManager(ManagerConfig{
 		Runner:           func(string, []string) (ManagedProcess, error) { return p, nil },
@@ -403,7 +411,7 @@ func TestManagerWaitsForReadinessAndShutsDownPermanently(t *testing.T) {
 	if got := mgr.Status().State; got != StateStarting {
 		t.Fatalf("state before readiness = %s, want Starting", got)
 	}
-	if _, err := fmt.Fprintln(p.stdoutW, "[LOG]  ProxyBridge started"); err != nil {
+	if _, err := fmt.Fprintln(p.stdoutW, line); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-startDone; err != nil || mgr.Status().State != StateRunning {
@@ -551,6 +559,15 @@ func TestWindowsJobObjectAndExecRunner(t *testing.T) {
 func TestIsAdminStatusFieldAndChecker(t *testing.T) {
 	// 验证真实系统检测调用安全无崩溃，且默认 Manager.Status().IsAdmin 与 IsProcessAdmin() 一致
 	realAdmin := IsProcessAdmin()
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			if got := IsProcessAdmin(); got != realAdmin {
+				t.Errorf("admin changed: %v", got)
+			}
+		})
+	}
+	wg.Wait()
 	defaultMgr := NewManager(ManagerConfig{SkipBinaryLookup: true})
 	if defaultMgr.Status().IsAdmin != realAdmin {
 		t.Fatalf("default Manager IsAdmin = %v, want %v", defaultMgr.Status().IsAdmin, realAdmin)
@@ -675,5 +692,53 @@ func TestAggregateActiveConnectionsFilteringDedupAndSorting(t *testing.T) {
 	}
 	if samples, ok := doc["sample_targets"].([]any); !ok || len(samples) != 3 {
 		t.Fatalf("JSON sample_targets = %v, want 3 entries", doc["sample_targets"])
+	}
+}
+
+func TestManagerExplicitVerboseLevel(t *testing.T) {
+	level := 0
+	mgr := NewManager(ManagerConfig{
+		TempDir: t.TempDir(), SkipBinaryLookup: true, VerboseLevel: &level,
+		Runner: func(_ string, args []string) (ManagedProcess, error) {
+			if len(args) != 4 || args[2] != "--verbose" || args[3] != "0" {
+				t.Fatalf("args=%q", args)
+			}
+			return newMockManagedProcess(123, false), nil
+		},
+	})
+	defer mgr.Shutdown()
+	level = 3
+	if err := mgr.Start([]string{"app.exe"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 在首次检查后取消，让测试能确定性地进入枚举循环。
+type cancelDuringScan struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c cancelDuringScan) Err() error {
+	err := c.Context.Err()
+	c.cancel()
+	return err
+}
+
+func TestProcessScanCancellation(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows process enumeration")
+	}
+	for _, early := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(t.Context())
+		if early {
+			cancel()
+		}
+		start := time.Now()
+		_, err := ListRunningProcessDetails(cancelDuringScan{ctx, cancel})
+		cancel()
+		if !errors.Is(err, context.Canceled) || time.Since(start) > time.Second {
+			t.Fatalf("early=%v: scan took %v, err=%v", early, time.Since(start), err)
+		}
 	}
 }

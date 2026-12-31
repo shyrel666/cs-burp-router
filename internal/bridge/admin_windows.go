@@ -3,6 +3,7 @@
 package bridge
 
 import (
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -13,8 +14,18 @@ type tokenElevation struct {
 	TokenIsElevated uint32
 }
 
-// IsProcessAdmin 检测当前 Windows 进程是否具备已提权的管理员令牌权限。
+var (
+	adminOnce    sync.Once
+	processAdmin bool
+)
+
+// IsProcessAdmin 缓存当前 Windows 进程的提权状态。
 func IsProcessAdmin() bool {
+	adminOnce.Do(func() { processAdmin = checkProcessAdmin() })
+	return processAdmin
+}
+
+func checkProcessAdmin() bool {
 	tok, err := syscall.OpenCurrentProcessToken()
 	if err == nil {
 		defer tok.Close()

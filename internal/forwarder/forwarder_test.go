@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -249,5 +250,135 @@ func TestValidateTargetAddr(t *testing.T) {
 		if err := ValidateTargetAddr(addr); err == nil {
 			t.Errorf("accepted invalid target %q", addr)
 		}
+	}
+}
+
+func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	s, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	for _, conn := range []net.Conn{c, s} {
+		if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return c.(*net.TCPConn), s.(*net.TCPConn)
+}
+
+func TestForwardWithStats(t *testing.T) {
+	for _, route := range []string{"Direct", "Burp"} {
+		t.Run(route, func(t *testing.T) {
+			client, local := tcpPair(t)
+			remote, server := tcpPair(t)
+			f := New(Config{DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return remote, nil
+			}})
+			peeked := []byte("initial-")
+			body := bytes.Repeat([]byte("payload"), 10000)
+			greeting := ""
+			reply := "server-reply"
+			var stats RelayStats
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				if route == "Burp" {
+					stats, err = f.BurpAtWithStats(t.Context(), local, f.BurpAddr(), "example.test:80", peeked)
+				} else {
+					stats, err = f.DirectWithStats(t.Context(), local, "example.test:80", peeked)
+				}
+				done <- err
+			}()
+			if route == "Burp" {
+				if _, err := http.ReadRequest(bufio.NewReader(server)); err != nil {
+					t.Fatal(err)
+				}
+				greeting = "hello-"
+				if _, err := io.WriteString(server, "HTTP/1.1 200 OK\r\n\r\n"+greeting); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := client.Write(body); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(server)
+			if err != nil || !bytes.Equal(got, append(peeked, body...)) {
+				t.Fatalf("upstream bytes = %d, err = %v", len(got), err)
+			}
+			time.Sleep(5 * time.Millisecond)
+			if _, err := io.WriteString(server, reply); err != nil {
+				t.Fatal(err)
+			}
+			if err := server.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(client)
+			if err != nil || string(data) != greeting+reply {
+				t.Fatalf("reply = %q, err = %v", data, err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if stats.BytesUp != int64(len(got)) || stats.BytesDown != int64(len(data)) || stats.Duration <= 0 {
+				t.Fatalf("stats = %+v", stats)
+			}
+		})
+	}
+}
+
+func TestRelayHalfCloseTimeout(t *testing.T) {
+	client, local := tcpPair(t)
+	remote, server := tcpPair(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := client.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := RelayWithStats(ctx, local, remote, nil, []byte("hello"), RelayOptions{HalfCloseTimeout: 100 * time.Millisecond})
+	elapsed := time.Since(start)
+	var timeout net.Error
+	if !errors.As(err, &timeout) || !timeout.Timeout() || elapsed < 90*time.Millisecond || elapsed > time.Second {
+		t.Fatalf("half close: %v after %v", err, elapsed)
+	}
+	if got, err := io.ReadAll(client); err != nil || string(got) != "hello" || stats.BytesDown != 5 {
+		t.Fatalf("buffered = %q, stats = %+v, err = %v", got, stats, err)
+	}
+	if _, err := server.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("server read = %v", err)
+	}
+}
+
+func TestRelayCancelBlockedWrites(t *testing.T) {
+	client, local := net.Pipe()
+	remote, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Relay(ctx, local, remote, []byte("up"), []byte("down")) }()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked relay did not exit")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -145,6 +146,8 @@ type ManagerConfig struct {
 	StopTimeout time.Duration
 	// LogCapacity 为引擎环形日志保留行数，<=0 时默认 200。
 	LogCapacity int
+	// VerboseLevel 为 ProxyBridge 日志级别，nil 时只输出引擎诊断日志。
+	VerboseLevel *int
 	// Runner 为可选的进程启动器；为空时使用真实系统进程启动器（含 HideWindow 与 Job Object）。
 	Runner Runner
 	// AdminChecker 为可选的管理员权限检测函数；为空时默认使用 IsProcessAdmin。
@@ -171,6 +174,7 @@ type Manager struct {
 	tempDir          string
 	startTimeout     time.Duration
 	stopTimeout      time.Duration
+	verboseLevel     int
 	runner           Runner
 	waitForReady     bool
 	requiresAdmin    bool
@@ -203,6 +207,10 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if stopTimeout <= 0 {
 		stopTimeout = DefaultStopTimeout
 	}
+	verboseLevel := 1
+	if cfg.VerboseLevel != nil {
+		verboseLevel = *cfg.VerboseLevel
+	}
 	runner := cfg.Runner
 	if runner == nil {
 		runner = defaultExecRunner
@@ -230,6 +238,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		tempDir:          cfg.TempDir,
 		startTimeout:     startTimeout,
 		stopTimeout:      stopTimeout,
+		verboseLevel:     verboseLevel,
 		runner:           runner,
 		waitForReady:     cfg.Runner == nil,
 		requiresAdmin:    runtime.GOOS == "windows" && cfg.Runner == nil,
@@ -413,7 +422,7 @@ func (m *Manager) startLocked(opts StartOptions, restart bool) error {
 		}
 	}
 
-	args := []string{"--profile", profilePath, "--verbose", "3"}
+	args := []string{"--profile", profilePath, "--verbose", strconv.Itoa(m.verboseLevel)}
 	proc, err := m.runner(binPath, args)
 	if err != nil {
 		_ = os.Remove(profilePath)
@@ -620,17 +629,23 @@ func (m *Manager) captureStream(prefix string, r io.Reader, ready chan<- struct{
 		}
 		m.logs.Append(prefix + line)
 		// Version 4.3.0 flushes the core log even when standard output is a pipe.
-		if ready != nil && (line == "[LOG]  ProxyBridge started" || line == "ProxyBridge is running. Press Ctrl+C to stop.") {
+		if ready != nil && isReadyLine(line) {
 			select {
 			case ready <- struct{}{}:
 			default:
 			}
+			ready = nil
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		m.logs.Append(prefix + "read output: " + err.Error())
 		_, _ = io.Copy(io.Discard, r)
 	}
+}
+
+func isReadyLine(line string) bool {
+	normalized := strings.ToLower(strings.Join(strings.Fields(line), " "))
+	return strings.Contains(normalized, "proxybridge started") || strings.Contains(normalized, "proxybridge is running")
 }
 
 func closeOutput(r io.Reader) {

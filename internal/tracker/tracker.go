@@ -7,7 +7,9 @@ import (
 
 const (
 	// DefaultCapacity 是内存环形缓冲默认保留的最大连接记录条数。
-	DefaultCapacity = 200
+	DefaultCapacity = 500
+	// 已淘汰但尚未结束的连接只保留 ID，结束时仍需更新累计统计。
+	evictedActive = -1
 )
 
 // 识别协议常量（用于看板展示与记录归类）。
@@ -48,6 +50,11 @@ type Record struct {
 	SNI        string    `json:"sni,omitempty"`
 	TLSVersion string    `json:"tlsVersion,omitempty"`
 	WeakTLS    bool      `json:"weakTLS,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
+	HTTPHost   string    `json:"httpHost,omitempty"`
+	DurationMs int64     `json:"durationMs,omitempty"`
+	BytesUp    int64     `json:"bytesUp,omitempty"`
+	BytesDown  int64     `json:"bytesDown,omitempty"`
 }
 
 // StartEntry 定义新连接进入路由阶段时写入追踪器的初始字段。
@@ -61,6 +68,36 @@ type StartEntry struct {
 	SNI        string
 	TLSVersion string
 	WeakTLS    bool
+	Reason     string `json:"reason,omitempty"`
+	HTTPHost   string `json:"httpHost,omitempty"`
+	DurationMs int64  `json:"durationMs,omitempty"`
+	BytesUp    int64  `json:"bytesUp,omitempty"`
+	BytesDown  int64  `json:"bytesDown,omitempty"`
+}
+
+// FinishStats 表示连接结束时的耗时及双向流量。
+type FinishStats struct {
+	DurationMs int64
+	BytesUp    int64
+	BytesDown  int64
+}
+
+// MetaPatch 用于补充探测元数据，空字符串保留原值，WeakTLS 随 TLSVersion 更新。
+type MetaPatch struct {
+	Protocol   string
+	SNI        string
+	HTTPHost   string
+	TLSVersion string
+	WeakTLS    bool
+}
+
+// Stats 是最近一次 Clear 以来的累计统计，独立于当前窗口容量。
+type Stats struct {
+	TotalSeen   uint64 `json:"totalSeen"`
+	Active      int    `json:"active"`
+	BurpTotal   uint64 `json:"burpTotal"`
+	DirectTotal uint64 `json:"directTotal"`
+	ErrorTotal  uint64 `json:"errorTotal"`
 }
 
 // Tracker 维护固定容量的并发安全连接环形缓冲区，并支持实时变更订阅。
@@ -72,12 +109,13 @@ type Tracker struct {
 	count    int
 	nextID   uint64
 	byID     map[uint64]int
+	stats    Stats
 
 	subMu sync.Mutex
 	subs  map[chan struct{}]struct{}
 }
 
-// New 创建指定容量的连接追踪器；capacity <= 0 时使用 DefaultCapacity (200)。
+// New 创建指定容量的连接追踪器；capacity <= 0 时使用 DefaultCapacity (500)。
 func New(capacity int) *Tracker {
 	if capacity <= 0 {
 		capacity = DefaultCapacity
@@ -114,13 +152,30 @@ func (t *Tracker) Start(entry StartEntry) uint64 {
 	id := t.nextID
 
 	if t.count == t.capacity {
-		evictedID := t.buf[t.head].ID
-		delete(t.byID, evictedID)
+		old := &t.buf[t.head]
+		if old.Status == StatusActive {
+			t.byID[old.ID] = evictedActive
+		} else {
+			delete(t.byID, old.ID)
+		}
 	} else {
 		t.count++
 	}
 
+	t.stats.TotalSeen++
+	t.stats.Active++
+	switch entry.Action {
+	case ActionBurp:
+		t.stats.BurpTotal++
+	case ActionDirect:
+		t.stats.DirectTotal++
+	}
 	t.buf[t.head] = Record{
+		Reason:     entry.Reason,
+		HTTPHost:   entry.HTTPHost,
+		DurationMs: entry.DurationMs,
+		BytesUp:    entry.BytesUp,
+		BytesDown:  entry.BytesDown,
 		ID:         id,
 		Timestamp:  ts,
 		ClientAddr: entry.ClientAddr,
@@ -142,42 +197,95 @@ func (t *Tracker) Start(entry StartEntry) uint64 {
 	return id
 }
 
-// Finish 在连接结束时更新对应记录的最终状态（err == nil 为 Closed，否则为 Error 并记录错误信息）。
-// 若该记录已被环形缓冲区淘汰或已被清空，则安全忽略。
+// Finish 保留已有流量字段，仅更新结束状态。
 func (t *Tracker) Finish(id uint64, err error) {
-	if id == 0 {
+	t.finish(id, nil, err)
+}
+
+// FinishWithStats 记录最终状态、双向字节数和耗时。同一连接仅结算一次。
+func (t *Tracker) FinishWithStats(id uint64, stats FinishStats, err error) {
+	t.finish(id, &stats, err)
+}
+
+func (t *Tracker) finish(id uint64, stats *FinishStats, err error) {
+	t.mu.Lock()
+	idx, ok := t.byID[id]
+	if !ok || (idx != evictedActive && t.buf[idx].Status != StatusActive) {
+		t.mu.Unlock()
 		return
 	}
-
-	updated := false
-	t.mu.Lock()
-	if idx, ok := t.byID[id]; ok && t.buf[idx].ID == id {
+	t.stats.Active--
+	if err != nil {
+		t.stats.ErrorTotal++
+	}
+	if idx == evictedActive {
+		delete(t.byID, id)
+	} else {
+		rec := &t.buf[idx]
+		rec.Status = StatusClosed
 		if err != nil {
-			t.buf[idx].Status = StatusError
-			t.buf[idx].Error = err.Error()
-		} else {
-			t.buf[idx].Status = StatusClosed
-			t.buf[idx].Error = ""
+			rec.Status = StatusError
+			rec.Error = err.Error()
 		}
-		updated = true
+		if stats != nil {
+			rec.DurationMs = stats.DurationMs
+			rec.BytesUp = stats.BytesUp
+			rec.BytesDown = stats.BytesDown
+		}
 	}
 	t.mu.Unlock()
+	t.notify()
+}
 
-	if updated {
-		t.notify()
+// UpdateMeta 只更新仍在窗口内的记录，忽略已清空或淘汰的 ID。
+func (t *Tracker) UpdateMeta(id uint64, patch MetaPatch) {
+	t.mu.Lock()
+	idx, ok := t.byID[id]
+	if !ok || idx == evictedActive {
+		t.mu.Unlock()
+		return
 	}
+	rec := &t.buf[idx]
+	if patch.Protocol != "" {
+		rec.Protocol = patch.Protocol
+	}
+	if patch.SNI != "" {
+		rec.SNI = patch.SNI
+	}
+	if patch.HTTPHost != "" {
+		rec.HTTPHost = patch.HTTPHost
+	}
+	if patch.TLSVersion != "" {
+		rec.TLSVersion = patch.TLSVersion
+		rec.WeakTLS = patch.WeakTLS
+	}
+	t.mu.Unlock()
+	t.notify()
+}
+
+// Stats 返回累计统计的副本。
+func (t *Tracker) Stats() Stats {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.stats
 }
 
 // List 按时间倒序（最新连接在前）返回当前所有连接记录的深拷贝切片。
 func (t *Tracker) List() []Record {
+	list, _ := t.Snapshot()
+	return list
+}
+
+// Snapshot 在同一读锁下获取窗口和累计统计，保证同一响应中的数据一致。
+func (t *Tracker) Snapshot() ([]Record, Stats) {
 	t.mu.RLock()
+	defer t.mu.RUnlock()
 	out := make([]Record, t.count)
 	for i := 0; i < t.count; i++ {
 		idx := (t.head - 1 - i + 2*t.capacity) % t.capacity
 		out[i] = t.buf[idx]
 	}
-	t.mu.RUnlock()
-	return out
+	return out, t.stats
 }
 
 // Clear 清空当前所有缓存的连接记录（保留单调递增的 nextID 防止旧连接关闭时误改新记录）。
@@ -185,6 +293,7 @@ func (t *Tracker) Clear() {
 	t.mu.Lock()
 	clear(t.buf)
 	clear(t.byID)
+	t.stats = Stats{}
 	t.head = 0
 	t.count = 0
 	t.mu.Unlock()

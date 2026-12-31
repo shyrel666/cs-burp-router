@@ -24,6 +24,8 @@ const (
 	DefaultListenAddr = "127.0.0.1:10808"
 	// DefaultHandshakeTimeout 是 SOCKS5 握手阶段的默认超时时间。
 	DefaultHandshakeTimeout = 10 * time.Second
+	// DefaultMaxConns 是握手中及转发中连接的总数上限。
+	DefaultMaxConns = 1024
 
 	socksVersion5 = 0x05
 
@@ -68,6 +70,7 @@ type DecisionEvent struct {
 	Reason     string
 	Pinned     bool
 	SNI        string
+	HTTPHost   string
 	TLSVersion string
 	WeakTLS    bool
 }
@@ -86,8 +89,17 @@ type ConnStartEvent struct {
 	Reason     string
 	Pinned     bool
 	SNI        string
+	HTTPHost   string
 	TLSVersion string
 	WeakTLS    bool
+}
+
+// ConnEndStats 从路由决策开始计时，包含拨号和隧道握手耗时，字节数仅含应用数据。
+type ConnEndStats struct {
+	Duration  time.Duration
+	BytesUp   int64
+	BytesDown int64
+	Err       error
 }
 
 // LifecycleHooks 定义连接生命周期回调钩子（必须并发安全）。
@@ -96,6 +108,8 @@ type LifecycleHooks struct {
 	OnConnStart func(ev ConnStartEvent) uint64
 	// OnConnEnd 在连接关闭或出错结束时触发；err == nil 表示 Closed，err != nil 表示 Error。
 	OnConnEnd func(id uint64, err error)
+	// OnConnEndStats 在连接结束时报告统计，可与 OnConnEnd 同时使用。
+	OnConnEndStats func(id uint64, stats ConnEndStats)
 }
 
 // Config 定义本地 SOCKS5 服务端的配置项。
@@ -104,6 +118,8 @@ type Config struct {
 	Detector         *detector.Detector
 	Forwarder        *forwarder.Forwarder
 	HandshakeTimeout time.Duration
+	// MaxConns <= 0 时使用 DefaultMaxConns。
+	MaxConns int
 	// BypassAll 开启后，除自身监听回环拒绝流量外，所有新连接跳过 Peek 直接走 Direct 直连。
 	BypassAll bool
 	// BypassAddrs 为额外强制排除（不经过 Burp 代理、直接直连）的本地监听地址列表，例如 Web 面板 127.0.0.1:18080。
@@ -136,6 +152,7 @@ type Server struct {
 	detector         *detector.Detector
 	forwarder        *forwarder.Forwarder
 	handshakeTimeout time.Duration
+	maxConns         int
 	bypassAddrs      []string
 	onDecision       func(DecisionEvent)
 	hooks            LifecycleHooks
@@ -175,6 +192,9 @@ func NewServer(cfg Config) *Server {
 	if hsTimeout <= 0 {
 		hsTimeout = DefaultHandshakeTimeout
 	}
+	if cfg.MaxConns <= 0 {
+		cfg.MaxConns = DefaultMaxConns
+	}
 	bypass := make([]string, len(cfg.BypassAddrs))
 	copy(bypass, cfg.BypassAddrs)
 
@@ -184,6 +204,7 @@ func NewServer(cfg Config) *Server {
 		detector:         det,
 		forwarder:        fwd,
 		handshakeTimeout: hsTimeout,
+		maxConns:         cfg.MaxConns,
 		bypassAddrs:      bypass,
 		onDecision:       cfg.OnDecision,
 		hooks:            cfg.Hooks,
@@ -407,12 +428,18 @@ func (s *Server) isClosed() bool {
 
 func (s *Server) trackConn(c net.Conn) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	if len(s.conns) >= s.maxConns {
+		s.mu.Unlock()
+		s.logf("socks5 connection limit reached (MaxConns=%d), rejecting %v", s.maxConns, c.RemoteAddr())
 		return false
 	}
 	s.conns[c] = struct{}{}
 	s.wg.Add(1)
+	s.mu.Unlock()
 	return true
 }
 
@@ -470,7 +497,7 @@ func (s *Server) handleConn(clientConn net.Conn) {
 			Action:     ActionRejected,
 			Reason:     "self-loopback",
 		})
-		s.emitConnEnd(connID, rejectErr)
+		s.emitConnEnd(connID, now, forwarder.RelayStats{}, rejectErr)
 		s.logf("rejected self-loopback connection from %s to socks5 %s", clientAddr, targetAddr)
 		return
 	}
@@ -484,6 +511,7 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		trackProto string
 		pinned     bool
 		sni        string
+		httpHost   string
 		tlsVersion string
 		weakTLS    bool
 		buffered   []byte
@@ -520,6 +548,9 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		}
 		replied = true
 		result, err := s.detector.Peek(clientConn)
+		if errors.Is(err, detector.ErrClientClosedBeforeData) {
+			return
+		}
 		if err != nil {
 			if !s.isClosed() {
 				connID := s.emitConnStart(ConnStartEvent{
@@ -532,7 +563,7 @@ func (s *Server) handleConn(clientConn net.Conn) {
 					Action:     ActionDirect,
 					Reason:     "detect-error",
 				})
-				s.emitConnEnd(connID, err)
+				s.emitConnEnd(connID, now, forwarder.RelayStats{}, err)
 				s.logf("detect protocol for %s error: %v", targetAddr, err)
 			}
 			return
@@ -541,6 +572,7 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		protocol = result.Protocol
 		trackProto = string(protocol)
 		sni = result.SNI
+		httpHost = result.HTTPHost
 		tlsVersion = result.TLSVersion
 		weakTLS = result.WeakTLS
 		buffered = result.Buffered
@@ -565,6 +597,7 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		Reason:     reason,
 		Pinned:     pinned,
 		SNI:        sni,
+		HTTPHost:   httpHost,
 		TLSVersion: tlsVersion,
 		WeakTLS:    weakTLS,
 	})
@@ -579,35 +612,37 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		Reason:     reason,
 		Pinned:     pinned,
 		SNI:        sni,
+		HTTPHost:   httpHost,
 		TLSVersion: tlsVersion,
 		WeakTLS:    weakTLS,
 	})
 
+	var stats forwarder.RelayStats
 	switch {
 	case action == ActionBurp:
-		err = s.forwarder.BurpAt(s.ctx, clientConn, burpAddr, targetAddr, buffered)
+		stats, err = s.forwarder.BurpAtWithStats(s.ctx, clientConn, burpAddr, targetAddr, buffered)
 	case replied:
-		err = s.forwarder.Direct(s.ctx, clientConn, targetAddr, buffered)
+		stats, err = s.forwarder.DirectWithStats(s.ctx, clientConn, targetAddr, buffered)
 	default:
-		err = s.forwardDirect(clientConn, targetAddr)
+		stats, err = s.forwardDirect(clientConn, targetAddr)
 	}
-	s.emitConnEnd(connID, s.normalizeForwardErr(err))
+	s.emitConnEnd(connID, decisionTime, stats, s.normalizeForwardErr(err))
 	if err != nil && !s.isClosed() {
 		s.logf("forward (%s) %s error: %v", action, targetAddr, err)
 	}
 }
 
-func (s *Server) forwardDirect(clientConn net.Conn, targetAddr string) error {
+func (s *Server) forwardDirect(clientConn net.Conn, targetAddr string) (forwarder.RelayStats, error) {
 	targetConn, err := s.forwarder.DialDirect(s.ctx, targetAddr)
 	if err != nil {
 		_ = writeReply(clientConn, directFailureReply(err))
-		return err
+		return forwarder.RelayStats{}, err
 	}
 	defer targetConn.Close()
 	if err := writeConnectReply(clientConn, targetConn.LocalAddr()); err != nil {
-		return fmt.Errorf("write socks5 success reply: %w", err)
+		return forwarder.RelayStats{}, fmt.Errorf("write socks5 success reply: %w", err)
 	}
-	return forwarder.Relay(s.ctx, clientConn, targetConn, nil, nil)
+	return forwarder.RelayWithStats(s.ctx, clientConn, targetConn, nil, nil, forwarder.RelayOptions{})
 }
 
 func directFailureReply(err error) byte {
@@ -666,7 +701,15 @@ func (s *Server) emitConnStart(ev ConnStartEvent) uint64 {
 	return 0
 }
 
-func (s *Server) emitConnEnd(id uint64, err error) {
+func (s *Server) emitConnEnd(id uint64, start time.Time, stats forwarder.RelayStats, err error) {
+	if s.hooks.OnConnEndStats != nil {
+		s.hooks.OnConnEndStats(id, ConnEndStats{
+			Duration:  time.Since(start),
+			BytesUp:   stats.BytesUp,
+			BytesDown: stats.BytesDown,
+			Err:       err,
+		})
+	}
 	if s.hooks.OnConnEnd != nil {
 		s.hooks.OnConnEnd(id, err)
 	}

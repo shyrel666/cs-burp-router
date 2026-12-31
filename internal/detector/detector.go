@@ -1,7 +1,6 @@
 package detector
 
 import (
-	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -25,7 +24,7 @@ const (
 const (
 	// DefaultPeekTimeout 是非白名单端口窥探首包的默认读取超时。
 	DefaultPeekTimeout = 200 * time.Millisecond
-	// PeekSize 是协议识别窥探的前缀字节数。
+	// PeekSize 保留旧版固定窥探长度，增量探测不再要求读满此长度。
 	PeekSize = 8
 )
 
@@ -41,16 +40,8 @@ var defaultDirectPorts = []uint16{
 	25,    // SMTP
 }
 
-var httpMethodPrefixes = [8]string{
-	"GET ",
-	"POST",
-	"PUT ",
-	"DELE",
-	"HEAD",
-	"OPTI",
-	"PATC",
-	"CONN",
-}
+// ErrClientClosedBeforeData 表示客户端未发送任何应用数据就已关闭写端。
+var ErrClientClosedBeforeData = errors.New("client closed before sending data")
 
 // DefaultDirectPorts 返回默认跳过 Peek 直连放行的端口白名单副本。
 func DefaultDirectPorts() []uint16 {
@@ -78,6 +69,8 @@ type Result struct {
 	FastPath bool
 	// SNI 为从 TLS ClientHello server_name 扩展解析出的主机名（非 TLS 或未携带时为空）。
 	SNI string
+	// HTTPHost 为明文 HTTP 首包中完整 Host 头的主机名，不含端口。
+	HTTPHost string
 	// TLSVersion 为客户端声明支持的最高 TLS 版本（如 "TLS 1.3" / "TLS 1.2" / "TLS 1.1" / "TLS 1.0"）。
 	TLSVersion string
 	// WeakTLS 当客户端最高仅支持 TLS 1.0 或 TLS 1.1（或更低版本）时为 true。
@@ -167,7 +160,7 @@ func (d *Detector) TLSReadTimeout() time.Duration {
 
 // Detect 按规范优先级判定协议：
 // 1. 命中端口白名单直接跳过 Peek，返回 TCP/Unknown (FastPath=true)；
-// 2. 其他端口设置 200ms 读取超时，使用 bufio.Reader.Peek(8) 窥探首包并完整提取缓冲区内所有已读字节。
+// 2. 其他端口在同一截止时间内增量匹配候选前缀，保留所有已读字节。
 func (d *Detector) Detect(conn net.Conn, targetPort uint16) (Result, error) {
 	if d.IsDirectPort(targetPort) {
 		return Result{
@@ -188,46 +181,34 @@ func (d *Detector) Peek(conn net.Conn) (Result, error) {
 		_ = conn.SetReadDeadline(time.Time{})
 	}()
 
-	br := bufio.NewReader(conn)
-	_, peekErr := br.Peek(PeekSize)
-
-	var buffered []byte
-	if n := br.Buffered(); n > 0 {
-		buffered = make([]byte, n)
-		if _, err := io.ReadFull(br, buffered); err != nil {
-			return Result{}, fmt.Errorf("drain peek buffer: %w", err)
-		}
-	}
-
-	if peekErr != nil && !isTimeoutError(peekErr) && !errors.Is(peekErr, io.EOF) && len(buffered) == 0 {
-		return Result{}, peekErr
-	}
-
-	proto := Classify(buffered)
-	res := Result{
-		Protocol: proto,
-		Buffered: buffered,
-		FastPath: false,
-	}
-
-	// 仅当前两字节命中 TLS 记录头 (0x16 0x03) 时，尝试补读完整 TLS Record（上限 4096 字节，额外超时 100ms）以解析 SNI 与版本。
-	// 无论读取超时、截断还是解析异常，均不报错中断连接，且所有已读字节完整保留在 res.Buffered 中。
-	if proto == ProtoTLS && len(buffered) >= 5 {
-		recordLen := int(binary.BigEndian.Uint16(buffered[3:5]))
-		wantTotal := 5 + recordLen
-		if wantTotal > MaxTLSRecordInspectSize {
-			wantTotal = MaxTLSRecordInspectSize
-		}
-		if len(buffered) < wantTotal && peekErr == nil {
-			if err := conn.SetReadDeadline(time.Now().Add(d.TLSReadTimeout())); err == nil {
-				extra := make([]byte, wantTotal-len(buffered))
-				n, _ := io.ReadFull(conn, extra)
-				if n > 0 {
-					buffered = append(buffered, extra[:n]...)
-					res.Buffered = buffered
-				}
+	buf := make([]byte, MaxTLSRecordInspectSize)
+	var res Result
+	for {
+		n, err := conn.Read(buf[len(res.Buffered):])
+		res.Buffered = buf[:len(res.Buffered)+n]
+		if err != nil && len(res.Buffered) == 0 {
+			if errors.Is(err, io.EOF) {
+				return Result{}, ErrClientClosedBeforeData
+			}
+			if !isTimeoutError(err) {
+				return Result{}, err
 			}
 		}
+		proto, pending := matchCandidatePrefix(res.Buffered)
+		if pending && err == nil {
+			continue
+		}
+		res.Protocol = proto
+		if proto == ProtoTLS && err == nil {
+			res.Buffered = d.readTLSRecord(conn, res.Buffered)
+		}
+		break
+	}
+
+	switch res.Protocol {
+	case ProtoHTTP:
+		res.HTTPHost = ParseHTTPHost(res.Buffered)
+	case ProtoTLS:
 		info := ParseClientHello(res.Buffered)
 		res.SNI = info.SNI
 		res.TLSVersion = info.TLSVersion
@@ -237,20 +218,33 @@ func (d *Detector) Peek(conn net.Conn) (Result, error) {
 	return res, nil
 }
 
-// Classify 根据窥探到的前导字节判定协议类型。
-func Classify(data []byte) Protocol {
-	if len(data) >= 2 && data[0] == 0x16 && data[1] == 0x03 {
-		return ProtoTLS
-	}
-	if len(data) >= 4 {
-		prefix := string(data[:4])
-		for _, m := range httpMethodPrefixes {
-			if prefix == m {
-				return ProtoHTTP
+// 记录头和正文共享一次额外超时。截断或超时时仍转发所有已读数据。
+func (d *Detector) readTLSRecord(conn net.Conn, buf []byte) []byte {
+	const header = 5
+	if len(buf) < header || len(buf) < header+int(binary.BigEndian.Uint16(buf[3:5])) {
+		if err := conn.SetReadDeadline(time.Now().Add(d.TLSReadTimeout())); err != nil {
+			return buf
+		}
+		if len(buf) < header {
+			n, err := io.ReadFull(conn, buf[len(buf):header])
+			buf = buf[:len(buf)+n]
+			if err != nil {
+				return buf
 			}
 		}
+		want := min(header+int(binary.BigEndian.Uint16(buf[3:5])), MaxTLSRecordInspectSize)
+		if len(buf) < want {
+			n, _ := io.ReadFull(conn, buf[len(buf):want])
+			buf = buf[:len(buf)+n]
+		}
 	}
-	return ProtoUnknown
+	return buf
+}
+
+// Classify 根据窥探到的前导字节判定协议类型。
+func Classify(data []byte) Protocol {
+	proto, _ := matchCandidatePrefix(data)
+	return proto
 }
 
 func isTimeoutError(err error) bool {

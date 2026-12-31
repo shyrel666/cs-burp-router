@@ -2,6 +2,7 @@ package detector
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -194,23 +195,96 @@ func TestDetectServerSpeaksFirstTimeoutAndClearDeadline(t *testing.T) {
 
 func TestDetectShortUnknownPacketPreservesBytes(t *testing.T) {
 	det := NewDefault()
-	client, server := newTCPPair(t)
+	for _, payload := range [][]byte{[]byte("PING\r\n"), {0, 1, 2}, {0x16, 0x04}, []byte("POSTX")} {
+		client, server := newTCPPair(t)
+		if _, err := client.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		res, err := det.Detect(server, 16379)
+		elapsed := time.Since(start)
+		t.Logf("%q -> %s in %v", payload, res.Protocol, elapsed)
+		if err != nil || res.Protocol != ProtoUnknown || !bytes.Equal(res.Buffered, payload) || elapsed >= 50*time.Millisecond {
+			t.Fatalf("Detect(%q) = %+v, %v after %v", payload, res, err, elapsed)
+		}
+	}
+}
 
-	// 发送不足 8 字节的短报文并等待服务端响应（不关闭写端）
-	shortPayload := []byte("PING\r\n")
-	if _, err := client.Write(shortPayload); err != nil {
-		t.Fatalf("write short payload: %v", err)
+func TestDetectEOF(t *testing.T) {
+	for _, prefix := range []string{"", "PRO", "GET "} {
+		client, server := newTCPPair(t)
+		if prefix != "" {
+			if _, err := io.WriteString(client, prefix); err != nil {
+				t.Fatal(err)
+			}
+		}
+		client.Close()
+		res, err := NewDefault().Detect(server, 8088)
+		if prefix == "" {
+			if !errors.Is(err, ErrClientClosedBeforeData) {
+				t.Fatalf("empty EOF: %v", err)
+			}
+		} else if err != nil || string(res.Buffered) != prefix || res.Protocol != Classify([]byte(prefix)) {
+			t.Fatalf("EOF after %q: %+v, %v", prefix, res, err)
+		}
 	}
+}
 
-	res, err := det.Detect(server, 16379)
-	if err != nil {
-		t.Fatalf("Detect error: %v", err)
+func TestDetectExtendedHTTPMethods(t *testing.T) {
+	for _, method := range []string{"PRI", "TRACE", "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "REPORT", "MERGE"} {
+		client, server := newTCPPair(t)
+		req := method + " / HTTP/1.1\r\nhOsT:\tAPI.Example.Com:8088 \r\n\r\n"
+		if _, err := io.WriteString(client, req); err != nil {
+			t.Fatal(err)
+		}
+		res, err := NewDefault().Detect(server, 8088)
+		if err != nil || res.Protocol != ProtoHTTP || res.HTTPHost != "api.example.com" || string(res.Buffered) != req {
+			t.Fatalf("%s: %+v, %v", method, res, err)
+		}
 	}
-	if res.Protocol != ProtoUnknown {
-		t.Fatalf("got protocol %q, want %q", res.Protocol, ProtoUnknown)
+}
+
+func TestDetectSplitPrefix(t *testing.T) {
+	hello := buildTestClientHello(tlsVer10, tlsVer12, "split.example", nil)
+	for _, data := range [][]byte{hello, []byte("PRI "), []byte("PROPFIND ")} {
+		client, server := net.Pipe()
+		t.Cleanup(func() { client.Close(); server.Close() })
+		go func() {
+			for _, b := range data {
+				if _, err := client.Write([]byte{b}); err != nil {
+					return
+				}
+			}
+		}()
+		start := time.Now()
+		res, err := NewDefault().Peek(server)
+		if err != nil || !bytes.Equal(res.Buffered, data) || time.Since(start) >= 50*time.Millisecond {
+			t.Fatalf("split %q: %+v, %v", data, res, err)
+		}
+		if data[0] == 0x16 {
+			if res.Protocol != ProtoTLS || res.SNI != "split.example" {
+				t.Fatalf("split TLS header: %+v", res)
+			}
+		} else if res.Protocol != ProtoHTTP || res.HTTPHost != "" {
+			t.Fatalf("split HTTP method: %+v", res)
+		}
 	}
-	if !bytes.Equal(res.Buffered, shortPayload) {
-		t.Fatalf("lost short peeked bytes: got %q, want %q", res.Buffered, shortPayload)
+}
+
+func TestParseHTTPHost(t *testing.T) {
+	for headers, want := range map[string]string{
+		"Host: [2001:DB8::1]:80\r\n":       "2001:db8::1",
+		"Host: [::1]\n":                    "::1",
+		"X-Host: other\nHost: 127.0.0.1\n": "127.0.0.1",
+		"Host: incomplete":                 "",
+		"\r\nHost: body\r\n":               "",
+		"X: " + string(bytes.Repeat([]byte("a"), 4096)) + "\nHost: late\n": "",
+	} {
+		raw := "GET / HTTP/1.1\r\n" + headers
+		buf := []byte(raw)
+		if got := ParseHTTPHost(buf); got != want || string(buf) != raw {
+			t.Errorf("ParseHTTPHost = %q, want %q (unchanged input)", got, want)
+		}
 	}
 }
 

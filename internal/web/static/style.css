@@ -1011,6 +1011,7 @@ select {
   font-size: 11.5px;
   color: var(--text-muted);
   padding-left: 6px;
+  white-space: nowrap;
 }
 
 /* Minimalist Table (Zero Vertical Lines, Airy Rows) */
@@ -1023,6 +1024,7 @@ select {
 
 .minimal-table {
   width: 100%;
+  min-width: 1080px;
   border-collapse: collapse;
   text-align: left;
   table-layout: fixed;
@@ -1030,7 +1032,7 @@ select {
 
 .minimal-table thead th {
   height: 38px;
-  padding: 0 20px;
+  padding: 0 14px;
   background: var(--bg-page);
   border-bottom: 1px solid var(--border);
   font-size: 12px;
@@ -1054,7 +1056,7 @@ select {
 
 .minimal-table tbody td {
   height: 44px;
-  padding: 6px 20px;
+  padding: 6px 14px;
   font-size: 13px;
   vertical-align: middle;
   overflow: hidden;
@@ -1063,7 +1065,7 @@ select {
 }
 
 .col-time {
-  width: 118px;
+  width: 124px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
@@ -1071,13 +1073,13 @@ select {
 }
 
 .col-target {
-  width: 260px;
+  width: 232px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
 .col-proto {
-  width: 196px;
+  width: 178px;
 }
 
 .col-action {
@@ -1089,7 +1091,7 @@ select {
 }
 
 .col-ops {
-  width: 186px;
+  width: 194px;
   text-align: right;
 }
 
@@ -1387,6 +1389,18 @@ select {
   min-width: 0;
 }
 
+.transfer-detail {
+  display: block;
+  font: 11px/1.35 var(--font-mono);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.transfer-detail:empty {
+  display: none;
+}
+
 .status-label {
   font-size: 12px;
   color: var(--text-muted);
@@ -1404,6 +1418,7 @@ select {
 }
 
 .status-err-detail {
+  user-select: text;
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--signal-error);

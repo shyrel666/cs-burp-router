@@ -32,6 +32,7 @@ import (
 const DefaultListenAddr = "127.0.0.1:18080"
 
 const streamWriteTimeout = 3 * time.Second
+const defaultStreamCoalesceWindow = 80 * time.Millisecond
 
 //go:embed static/*
 var embeddedAssets embed.FS
@@ -54,6 +55,8 @@ type Config struct {
 	ProcessLister       ProcessListFunc
 	ProcessDetailLister ProcessDetailListFunc
 	Logger              *log.Logger
+	// StreamCoalesceWindow 为相邻连接快照的最小推送间隔，默认 80ms。
+	StreamCoalesceWindow time.Duration
 }
 
 // ConnectionsResponse 是 GET /api/connections 与 SSE 推送的响应载荷。
@@ -61,6 +64,7 @@ type ConnectionsResponse struct {
 	Connections []tracker.Record `json:"connections"`
 	Total       int              `json:"total"`
 	Capacity    int              `json:"capacity"`
+	Stats       *tracker.Stats   `json:"stats,omitempty"`
 }
 
 // ConfigResponse 是 GET/POST /api/config 返回的完整运行时配置快照。
@@ -119,16 +123,17 @@ type certActionErrorResponse struct {
 
 // Server 提供内嵌单页看板静态资源与运行时管理 REST/SSE 接口。
 type Server struct {
-	listenAddr          string
-	tracker             *tracker.Tracker
-	detector            *detector.Detector
-	forwarder           *forwarder.Forwarder
-	socksServer         *socks5.Server
-	bridge              *bridge.Manager
-	cert                *cert.Manager
-	processLister       ProcessListFunc
-	processDetailLister ProcessDetailListFunc
-	logger              *log.Logger
+	listenAddr           string
+	tracker              *tracker.Tracker
+	detector             *detector.Detector
+	forwarder            *forwarder.Forwarder
+	socksServer          *socks5.Server
+	bridge               *bridge.Manager
+	cert                 *cert.Manager
+	processLister        ProcessListFunc
+	processDetailLister  ProcessDetailListFunc
+	logger               *log.Logger
+	streamCoalesceWindow time.Duration
 
 	configMu            sync.RWMutex
 	standaloneBypassAll bool
@@ -146,6 +151,9 @@ type Server struct {
 
 // NewServer 根据配置创建 Web 看板服务端。
 func NewServer(cfg Config) *Server {
+	if cfg.StreamCoalesceWindow <= 0 {
+		cfg.StreamCoalesceWindow = defaultStreamCoalesceWindow
+	}
 	listenAddr := cfg.ListenAddr
 	if listenAddr == "" {
 		listenAddr = DefaultListenAddr
@@ -197,20 +205,21 @@ func NewServer(cfg Config) *Server {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		listenAddr:          listenAddr,
-		tracker:             tr,
-		detector:            det,
-		forwarder:           fwd,
-		socksServer:         cfg.SocksServer,
-		bridge:              br,
-		cert:                certMgr,
-		processLister:       procLister,
-		processDetailLister: detailLister,
-		logger:              cfg.Logger,
-		standaloneOverrides: socks5.NewOverrideStore(),
-		sessionToken:        rand.Text(),
-		ctx:                 ctx,
-		cancel:              cancel,
+		listenAddr:           listenAddr,
+		tracker:              tr,
+		detector:             det,
+		forwarder:            fwd,
+		socksServer:          cfg.SocksServer,
+		bridge:               br,
+		cert:                 certMgr,
+		processLister:        procLister,
+		processDetailLister:  detailLister,
+		logger:               cfg.Logger,
+		streamCoalesceWindow: cfg.StreamCoalesceWindow,
+		standaloneOverrides:  socks5.NewOverrideStore(),
+		sessionToken:         rand.Text(),
+		ctx:                  ctx,
+		cancel:               cancel,
 	}
 
 	mux := http.NewServeMux()
@@ -392,15 +401,17 @@ func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusMethodNotAllowed, "only GET is allowed")
 		return
 	}
-	list := s.tracker.List()
-	if list == nil {
-		list = []tracker.Record{}
-	}
-	writeJSON(w, http.StatusOK, ConnectionsResponse{
+	writeJSON(w, http.StatusOK, s.connectionsSnapshot())
+}
+
+func (s *Server) connectionsSnapshot() ConnectionsResponse {
+	list, stats := s.tracker.Snapshot()
+	return ConnectionsResponse{
 		Connections: list,
 		Total:       len(list),
 		Capacity:    s.tracker.Capacity(),
-	})
+		Stats:       &stats,
+	}
 }
 
 func (s *Server) handleConnectionsStream(w http.ResponseWriter, r *http.Request) {
@@ -430,15 +441,7 @@ func (s *Server) handleConnectionsStream(w http.ResponseWriter, r *http.Request)
 	}
 
 	sendSnapshot := func() error {
-		list := s.tracker.List()
-		if list == nil {
-			list = []tracker.Record{}
-		}
-		payload, err := json.Marshal(ConnectionsResponse{
-			Connections: list,
-			Total:       len(list),
-			Capacity:    s.tracker.Capacity(),
-		})
+		payload, err := json.Marshal(s.connectionsSnapshot())
 		if err != nil {
 			return err
 		}
@@ -451,6 +454,12 @@ func (s *Server) handleConnectionsStream(w http.ResponseWriter, r *http.Request)
 
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
+	lastSent := time.Now()
+	timer := time.NewTimer(s.streamCoalesceWindow)
+	timer.Stop()
+	defer timer.Stop()
+	var flush <-chan time.Time
+	updates := notifyCh
 
 	for {
 		select {
@@ -458,15 +467,30 @@ func (s *Server) handleConnectionsStream(w http.ResponseWriter, r *http.Request)
 			return
 		case <-s.ctx.Done():
 			return
-		case <-notifyCh:
-			if err := sendSnapshot(); err != nil {
-				return
+		case <-updates:
+			if remaining := s.streamCoalesceWindow - time.Since(lastSent); remaining > 0 {
+				// 等待补推期间停读单槽通知，突发事件无需逐个唤醒处理。
+				timer.Reset(remaining)
+				flush, updates = timer.C, nil
+				continue
+			}
+		case <-flush:
+			flush, updates = nil, notifyCh
+			// 只合并快照前的通知，序列化期间的新变更留到下一帧。
+			select {
+			case <-notifyCh:
+			default:
 			}
 		case <-heartbeat.C:
 			if err := writeEvent(": keepalive\n\n"); err != nil {
 				return
 			}
+			continue
 		}
+		if err := sendSnapshot(); err != nil {
+			return
+		}
+		lastSent = time.Now()
 	}
 }
 

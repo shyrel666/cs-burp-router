@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cs-burp-router/internal/bridge"
@@ -170,8 +171,53 @@ func TestOfflineEmbeddedAssetsHaveNoExternalLinks(t *testing.T) {
 	}
 }
 
+func TestConnectionsDashboardFields(t *testing.T) {
+	page, err := embeddedAssets.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{`id="connTableBody"`, `id="totalSeenHint"`, fmt.Sprintf(">0 / %d<", tracker.DefaultCapacity)} {
+		if !bytes.Contains(page, []byte(marker)) {
+			t.Errorf("missing connection table markup %q", marker)
+		}
+	}
+
+	tr := tracker.New(1)
+	tr.Finish(tr.Start(tracker.StartEntry{Action: tracker.ActionDirect}), nil)
+	id := tr.Start(tracker.StartEntry{
+		Target: "192.0.2.1:80", Protocol: tracker.ProtoHTTP, Action: tracker.ActionBurp,
+		Reason: "peek-http", HTTPHost: "app.example",
+	})
+	tr.FinishWithStats(id, tracker.FinishStats{DurationMs: 42, BytesUp: 123, BytesDown: 456}, nil)
+	srv := NewServer(Config{Tracker: tr})
+	defer srv.Close()
+	req := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/api/connections", nil)
+	req.Header.Set("Authorization", "Bearer "+srv.sessionToken)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	var data struct {
+		Connections []map[string]any `json:"connections"`
+		Stats       map[string]int   `json:"stats"`
+		Total       int              `json:"total"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if len(data.Connections) != 1 || data.Total != 1 || data.Stats["totalSeen"] != 2 {
+		t.Fatalf("window and cumulative counts: %s", w.Body)
+	}
+	for field, want := range map[string]any{
+		"httpHost": "app.example", "reason": "peek-http", "durationMs": 42.0,
+		"bytesUp": 123.0, "bytesDown": 456.0,
+	} {
+		if got := data.Connections[0][field]; got != want {
+			t.Errorf("dashboard field %q = %v, want %v", field, got, want)
+		}
+	}
+}
+
 func TestConnectionsListClearAndSSEStream(t *testing.T) {
-	tr := tracker.New(200)
+	tr := tracker.New(0)
 	srv := NewServer(Config{Tracker: tr})
 	baseURL := startDashboard(t, srv)
 	client := dashboardClient(t, srv, baseURL)
@@ -186,6 +232,9 @@ func TestConnectionsListClearAndSSEStream(t *testing.T) {
 		t.Fatalf("decode initial connections: %v", err)
 	}
 	_ = resp.Body.Close()
+	if initData.Capacity != 500 || initData.Stats == nil || *initData.Stats != (tracker.Stats{}) {
+		t.Fatalf("initial capacity/stats: %+v", initData)
+	}
 	if initData.Total != 0 || initData.Connections == nil || len(initData.Connections) != 0 {
 		t.Fatalf("expected empty non-nil slice, got %+v", initData)
 	}
@@ -221,7 +270,7 @@ func TestConnectionsListClearAndSSEStream(t *testing.T) {
 
 	// 首次快照为空
 	firstSnap := readSSEDataLine()
-	if firstSnap.Total != 0 {
+	if firstSnap.Total != 0 || firstSnap.Stats == nil || *firstSnap.Stats != (tracker.Stats{}) {
 		t.Fatalf("expected initial SSE total 0, got %d", firstSnap.Total)
 	}
 
@@ -235,7 +284,8 @@ func TestConnectionsListClearAndSSEStream(t *testing.T) {
 
 	tr.Finish(id1, errors.New("connection reset"))
 	errSnap := readSSEDataLine()
-	if errSnap.Total != 1 || errSnap.Connections[0].Status != tracker.StatusError || errSnap.Connections[0].Error != "connection reset" {
+	if errSnap.Stats == nil || *errSnap.Stats != (tracker.Stats{TotalSeen: 1, DirectTotal: 1, ErrorTotal: 1}) ||
+		errSnap.Total != 1 || errSnap.Connections[0].Status != tracker.StatusError || errSnap.Connections[0].Error != "connection reset" {
 		t.Fatalf("unexpected SSE error snapshot: %+v", errSnap)
 	}
 
@@ -250,9 +300,117 @@ func TestConnectionsListClearAndSSEStream(t *testing.T) {
 	}
 
 	clearedSnap := readSSEDataLine()
-	if clearedSnap.Total != 0 {
+	if clearedSnap.Total != 0 || clearedSnap.Stats == nil || *clearedSnap.Stats != (tracker.Stats{}) {
 		t.Fatalf("expected total 0 after clear, got %d", clearedSnap.Total)
 	}
+}
+
+// 用可控时钟捕获真实 SSE handler 输出，避免依赖调度速度或本机网络负载。
+type streamRecorder struct {
+	*httptest.ResponseRecorder
+	events chan string
+}
+
+func (w streamRecorder) WriteString(event string) (int, error) {
+	w.events <- event
+	return len(event), nil
+}
+
+func (streamRecorder) SetWriteDeadline(time.Time) error { return nil }
+
+func TestConnectionsStreamBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := tracker.New(0)
+		srv := NewServer(Config{Tracker: tr})
+		defer srv.Close()
+		w := streamRecorder{httptest.NewRecorder(), make(chan string, 512)}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/connections/stream", nil)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.handleConnectionsStream(w, req)
+		}()
+		var raw []string
+		frames := func(want int) ConnectionsResponse {
+			t.Helper()
+			synctest.Wait()
+			for len(w.events) > 0 {
+				raw = append(raw, <-w.events)
+			}
+			if len(raw) != want {
+				t.Fatalf("got %d frames, want %d", len(raw), want)
+			}
+			var latest ConnectionsResponse
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(raw[len(raw)-1], "event: connections\ndata: ")), &latest); err != nil {
+				t.Fatal(err)
+			}
+			return latest
+		}
+		if snap := frames(1); snap.Total != 0 {
+			t.Fatal("expected empty first frame")
+		}
+		for range 150 {
+			id := tr.Start(tracker.StartEntry{Action: tracker.ActionBurp})
+			tr.Finish(id, nil)
+			time.Sleep(100 * time.Microsecond)
+		}
+		frames(1)
+		time.Sleep(65 * time.Millisecond)
+		last := frames(2)
+		if last.Total != 150 || len(last.Connections) != 150 || last.Stats == nil || *last.Stats != (tracker.Stats{TotalSeen: 150, BurpTotal: 150}) {
+			t.Fatalf("burst: total=%d stats=%+v", last.Total, last.Stats)
+		}
+		for _, rec := range last.Connections {
+			if rec.Status != tracker.StatusClosed {
+				t.Fatalf("incomplete record: %+v", rec)
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+		frames(2)
+		tr.Start(tracker.StartEntry{Action: tracker.ActionDirect})
+		if snap := frames(3); snap.Stats.Active != 1 || snap.Stats.DirectTotal != 1 {
+			t.Fatalf("leading frame: %+v", snap.Stats)
+		}
+		tr.Clear()
+		frames(3)
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("request cancellation did not stop pending timer")
+		}
+	})
+}
+
+func TestConnectionsStreamCustomWindowAndShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewServer(Config{StreamCoalesceWindow: 20 * time.Millisecond})
+		w := streamRecorder{httptest.NewRecorder(), make(chan string, 512)}
+		req := httptest.NewRequest(http.MethodGet, "/api/connections/stream", nil)
+		done := make(chan struct{})
+		go func() { defer close(done); srv.handleConnectionsStream(w, req) }()
+		synctest.Wait()
+		srv.tracker.Clear()
+		time.Sleep(20 * time.Millisecond)
+		synctest.Wait()
+		if n := len(w.events); n != 2 {
+			t.Fatalf("frames=%d", n)
+		}
+		srv.tracker.Clear()
+		synctest.Wait()
+		if err := srv.Close(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("server shutdown did not stop pending timer")
+		}
+	})
 }
 
 func TestConfigValidationAndEndToEndHotReload(t *testing.T) {

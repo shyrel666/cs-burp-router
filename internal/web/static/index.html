@@ -185,13 +185,14 @@
               <circle cx="7" cy="7" r="4.6" stroke="currentColor" stroke-width="1.35"/>
               <path d="M10.5 10.5L13.8 13.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
             </svg>
-            <input id="keywordInput" type="search" placeholder="搜索地址、SNI、协议或状态..." autocomplete="off" spellcheck="false">
+            <input id="keywordInput" type="search" placeholder="搜索地址、SNI、Host 或状态" autocomplete="off" spellcheck="false">
             <kbd id="searchSlashHint">/</kbd>
           </label>
 
           <button type="button" id="pauseStreamBtn" class="btn btn-ghost">暂停</button>
           <button type="button" id="clearBtn" class="btn btn-ghost">清空</button>
-          <span id="capacityHint" class="capacity-meta" title="内存环形缓冲容量">0 / 200</span>
+          <span id="capacityHint" class="capacity-meta" title="当前记录数 / 窗口容量">0 / 500</span>
+          <span id="totalSeenHint" class="capacity-meta" title="自上次清空以来的连接总数">累计 0</span>
         </div>
       </div>
 
@@ -200,7 +201,7 @@
           <thead>
             <tr>
               <th class="col-time">时间</th>
-              <th class="col-target">目标地址 / SNI</th>
+              <th class="col-target">目标地址 / SNI / Host</th>
               <th class="col-proto">识别协议</th>
               <th class="col-action">路由动作</th>
               <th class="col-status">状态 / 错误信息</th>
