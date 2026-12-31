@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	maxProfileRules      = 256
-	maxProfileFieldBytes = 8191
+	// ProxyBridge Windows CLI/Core hard limits (Windows/cli/main.c & Windows/src/ProxyBridge.h).
+	maxProfileProxyConfigs = 32
+	maxProfileRules        = 256
+	maxProfileFieldBytes   = 8191
 )
 
 // Profile 严格对应 ProxyBridge .pbprofile 配置文件的顶层 JSON 结构。
@@ -94,24 +96,43 @@ func BuildProfile(opts ProfileOptions) (Profile, error) {
 	}
 
 	// Share one ephemeral secret within this profile, never across restarts.
+	// ProxyBridge accepts at most MAX_PROXY_CONFIGS (32) proxy entries: keep
+	// 1-to-1 per-process attribution up to 32 processes, and reserve config #32
+	// as a shared fallback for rules #32..#256 when more than 32 are selected.
 	secret := rand.Text()
-	configs := make([]ProxyConfig, 0, len(cleanedProcs))
+	dedicatedCount := len(cleanedProcs)
+	needShared := dedicatedCount > maxProfileProxyConfigs
+	if needShared {
+		dedicatedCount = maxProfileProxyConfigs - 1
+	}
+
+	configCount := dedicatedCount
+	if needShared {
+		configCount = maxProfileProxyConfigs
+	}
+	configs := make([]ProxyConfig, 0, configCount)
 	rules := make([]ProxyRule, 0, len(cleanedProcs))
+
 	for i, proc := range cleanedProcs {
-		if len(proc) > 255 {
-			return Profile{}, errors.New("process name exceeds the RFC 1929 limit of 255 UTF-8 bytes")
+		var configID int
+		if i < dedicatedCount {
+			if len(proc) > 255 {
+				return Profile{}, errors.New("process name exceeds the RFC 1929 limit of 255 UTF-8 bytes")
+			}
+			configID = i + 1
+			configs = append(configs, ProxyConfig{
+				Id:                configID,
+				Name:              "Local SOCKS5 " + strconv.Itoa(configID),
+				Type:              "SOCKS5",
+				Host:              host,
+				Port:              portStr,
+				Username:          proc,
+				Password:          secret,
+				SendDomainToProxy: targetDomains != "",
+			})
+		} else {
+			configID = maxProfileProxyConfigs
 		}
-		id := i + 1
-		configs = append(configs, ProxyConfig{
-			Id:                id,
-			Name:              "Local SOCKS5 " + strconv.Itoa(id),
-			Type:              "SOCKS5",
-			Host:              host,
-			Port:              portStr,
-			Username:          proc,
-			Password:          secret,
-			SendDomainToProxy: targetDomains != "",
-		})
 		rules = append(rules, ProxyRule{
 			Name:              "Route " + proc,
 			ProcessName:       proc,
@@ -122,7 +143,20 @@ func BuildProfile(opts ProfileOptions) (Profile, error) {
 			Action:            "PROXY",
 			IsEnabled:         true,
 			LocalhostViaProxy: false,
-			ProxyConfigId:     id,
+			ProxyConfigId:     configID,
+		})
+	}
+
+	if needShared {
+		configs = append(configs, ProxyConfig{
+			Id:                maxProfileProxyConfigs,
+			Name:              "Local SOCKS5 Shared",
+			Type:              "SOCKS5",
+			Host:              host,
+			Port:              portStr,
+			Username:          "",
+			Password:          "",
+			SendDomainToProxy: targetDomains != "",
 		})
 	}
 

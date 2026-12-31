@@ -168,6 +168,80 @@ func TestProfileLimitsAndLiteralExecutableNames(t *testing.T) {
 	}
 }
 
+func TestBuildProfileCapsProxyConfigsAt32(t *testing.T) {
+	const socksAddr = "127.0.0.1:10808"
+
+	makeProcs := func(n int) []string {
+		out := make([]string, n)
+		for i := range n {
+			out[i] = fmt.Sprintf("app%03d.exe", i+1)
+		}
+		return out
+	}
+
+	// 1. 恰好 32 个进程：全部获得 1 对 1 独立 ProxyConfig 与 RFC 1929 用户名归属
+	prof32, err := BuildProfile(ProfileOptions{SocksAddr: socksAddr, Processes: makeProcs(maxProfileProxyConfigs)})
+	if err != nil {
+		t.Fatalf("BuildProfile(32): %v", err)
+	}
+	if len(prof32.ProxyConfigs) != maxProfileProxyConfigs || len(prof32.ProxyRules) != maxProfileProxyConfigs {
+		t.Fatalf("32 procs: configs=%d rules=%d", len(prof32.ProxyConfigs), len(prof32.ProxyRules))
+	}
+	if prof32.NextProxyConfigId != maxProfileProxyConfigs+1 {
+		t.Fatalf("NextProxyConfigId=%d, want %d", prof32.NextProxyConfigId, maxProfileProxyConfigs+1)
+	}
+	secret32 := prof32.ProxyConfigs[0].Password
+	if secret32 == "" {
+		t.Fatal("expected non-empty secret")
+	}
+	for i := range maxProfileProxyConfigs {
+		c := prof32.ProxyConfigs[i]
+		r := prof32.ProxyRules[i]
+		if c.Id != i+1 || c.Username != r.ProcessName || c.Password != secret32 || r.ProxyConfigId != c.Id {
+			t.Fatalf("32 procs idx %d mismatch: cfg=%+v rule=%+v", i, c, r)
+		}
+	}
+
+	// 2. 超过 32 个进程（33 与 256）：前 31 个独立归属，第 32 个为共享匿名兜底配置，全部规则绑定合法 ID
+	for _, total := range []int{maxProfileProxyConfigs + 1, maxProfileRules} {
+		prof, err := BuildProfile(ProfileOptions{SocksAddr: socksAddr, Processes: makeProcs(total)})
+		if err != nil {
+			t.Fatalf("BuildProfile(%d): %v", total, err)
+		}
+		if len(prof.ProxyConfigs) != maxProfileProxyConfigs {
+			t.Fatalf("%d procs: got %d ProxyConfigs, want %d", total, len(prof.ProxyConfigs), maxProfileProxyConfigs)
+		}
+		if len(prof.ProxyRules) != total {
+			t.Fatalf("%d procs: got %d ProxyRules, want %d", total, len(prof.ProxyRules), total)
+		}
+		if prof.NextProxyConfigId != maxProfileProxyConfigs+1 {
+			t.Fatalf("%d procs: NextProxyConfigId=%d, want %d", total, prof.NextProxyConfigId, maxProfileProxyConfigs+1)
+		}
+
+		secret := prof.ProxyConfigs[0].Password
+		if secret == "" {
+			t.Fatalf("%d procs: expected non-empty secret on dedicated configs", total)
+		}
+		for i := range maxProfileProxyConfigs - 1 {
+			c := prof.ProxyConfigs[i]
+			r := prof.ProxyRules[i]
+			if c.Id != i+1 || c.Username != r.ProcessName || c.Password != secret || r.ProxyConfigId != c.Id {
+				t.Fatalf("%d procs dedicated idx %d mismatch: cfg=%+v rule=%+v", total, i, c, r)
+			}
+		}
+
+		shared := prof.ProxyConfigs[maxProfileProxyConfigs-1]
+		if shared.Id != maxProfileProxyConfigs || shared.Username != "" || shared.Password != "" || shared.Host != "127.0.0.1" || shared.Port != "10808" {
+			t.Fatalf("%d procs shared fallback config invalid: %+v", total, shared)
+		}
+		for i := maxProfileProxyConfigs - 1; i < total; i++ {
+			if prof.ProxyRules[i].ProxyConfigId != maxProfileProxyConfigs {
+				t.Fatalf("%d procs overflow rule %d ProxyConfigId=%d, want %d", total, i, prof.ProxyRules[i].ProxyConfigId, maxProfileProxyConfigs)
+			}
+		}
+	}
+}
+
 // mockManagedProcess 用于无外部依赖地模拟子进程生命周期、优雅退出、卡死强杀及日志输出。
 type mockManagedProcess struct {
 	pid            int
