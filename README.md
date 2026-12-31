@@ -1,6 +1,6 @@
 <div align="center">
   <img src="packaging/logo.svg" width="84" height="84" alt="CS-Burp-Router Logo" />
-  <h1>CS-Burp-Router v1.2</h1>
+  <h1>CS-Burp-Router v1.3</h1>
   <p><strong>专为 Windows C/S 客户端打造的智能抓包分流器</strong></p>
   <p>HTTP / HTTPS 自动送入 Burp Suite，数据库与非 HTTP 流量自动直连放行，彻底告别抓包卡死与超时。</p>
 
@@ -86,6 +86,8 @@ Proxy
 
 此时操作目标客户端，HTTP / HTTPS 请求就会自动出现在 Burp Suite 的 **Proxy → HTTP history** 中，数据库流量则保持直连不卡顿。
 
+连接时间下方的徽标显示来源进程。按 `/` 输入进程名即可筛选，例如 `java.exe`。普通 SOCKS5 模式在 Windows 上通过本机 TCP 表查找来源，悬停可查看已识别的 PID。查不到进程名时不显示徽标。透明接管使用 [ProxyBridge 4.3.0 实测通过的 RFC 1929 方案](docs/proxybridge/spike-multi-proxyconfig.md)，可区分不同进程名，同名实例共用一个名称。
+
 ---
 
 ### 第 4 步：需要抓 HTTPS 时，一键安装 Burp 证书
@@ -127,6 +129,7 @@ Proxy
 
 ### 场景 5：客户端报错，不确定是不是抓包导致的
 点击控制台顶部 **「全局直连」**，所有新建连接会立刻绕过 Burp（优先级高于单目标覆盖规则）。
+- 单独切换该开关无需写入配置文件，在只读目录也能使用。程序重启后恢复智能分流。
 - 切换后如果业务恢复正常，说明问题出在 Burp 侧（通常是没勾隐形代理、没装证书或旧版 TLS 未启用）；
 - 排查完毕点击 **「恢复智能分流」** 即可继续抓包。
 
@@ -210,6 +213,8 @@ Proxy
 7. **默认分流**将 HTTP 和 TLS 送入 Burp，未知 TCP 直连，空连接关闭时不拨号。
 
 Web 和 SOCKS5 共用原子发布的只读策略快照。按原始目标强制进 Burp 时，路由器先建立 CONNECT 隧道，成功后再应答 SOCKS5，并从中继首块数据补充协议信息。连接表通过 SSE 合并更新，显示累计统计、耗时与双向字节数。
+
+看板共用一条 SSE 连接接收连接记录、接管状态、增量日志、策略和 Burp 连通性变化。多个标签页自动同步配置及覆盖规则，切回前台时重新获取快照。空闲时浏览器不轮询，服务端每 15 秒发送一次心跳。看板在线时，服务端每 5 秒检查一次 Burp TCP 端口，多个标签页共用缓存。
 
 ```mermaid
 flowchart LR

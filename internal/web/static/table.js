@@ -1,5 +1,14 @@
 import { splitTargetHostPort } from "./overrides.js";
 
+export function matchesKeyword(rec, keyword) {
+  if (!keyword) return true;
+  return [
+    rec.processName, rec.pid, rec.target, rec.sni, rec.httpHost, rec.reason,
+    rec.protocol, rec.tlsVersion, rec.weakTLS ? "弱加密 weak" : "",
+    rec.pinned ? "pinned 手动覆盖" : "", rec.action, rec.status, rec.error,
+  ].filter(Boolean).join(" ").toLowerCase().includes(keyword.toLowerCase());
+}
+
 export function createTableController({ apiFetch, copyText, showToast, overridesCtrl }) {
   const state = {
     connections: [],
@@ -56,27 +65,7 @@ export function createTableController({ apiFetch, copyText, showToast, overrides
     if (state.actionFilter === "Direct" && rec.action !== "Direct") return false;
     if (state.actionFilter === "ERROR" && !isErrorRecord(rec)) return false;
 
-    if (state.keyword) {
-      const kw = state.keyword.toLowerCase();
-      const hay = [
-        rec.target,
-        rec.sni,
-        rec.httpHost,
-        rec.reason,
-        rec.protocol,
-        rec.tlsVersion,
-        rec.weakTLS ? "弱加密 weak" : "",
-        rec.pinned ? "pinned 手动覆盖" : "",
-        rec.action,
-        rec.status,
-        rec.error,
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase();
-      if (!hay.includes(kw)) return false;
-    }
-    return true;
+    return matchesKeyword(rec, state.keyword);
   }
 
   const rowMap = new Map();
@@ -187,9 +176,14 @@ export function createTableController({ apiFetch, copyText, showToast, overrides
   function updateRow(row, rec) {
     const { tr, sig, status, error, transfer } = row;
     const cells = tr.cells;
-    if (changed(sig, "time", rec.timestamp)) {
+    if (changed(sig, "time", [rec.timestamp, rec.processName, rec.pid])) {
       cells[0].textContent = formatTime(rec.timestamp);
       cells[0].title = rec.timestamp || "";
+      if (rec.processName) {
+        const badge = span("process-badge", rec.processName);
+        badge.title = rec.processName + (rec.pid ? " · PID " + rec.pid : "");
+        cells[0].append(badge);
+      }
     }
     if (changed(sig, "target", [rec.target, rec.sni, rec.httpHost])) {
       cells[1].replaceChildren(targetContent(rec));

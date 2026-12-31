@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -92,8 +93,25 @@ func BuildProfile(opts ProfileOptions) (Profile, error) {
 		return Profile{}, fmt.Errorf("target domains exceed the ProxyBridge limit of %d bytes", maxProfileFieldBytes)
 	}
 
+	// Share one ephemeral secret within this profile, never across restarts.
+	secret := rand.Text()
+	configs := make([]ProxyConfig, 0, len(cleanedProcs))
 	rules := make([]ProxyRule, 0, len(cleanedProcs))
-	for _, proc := range cleanedProcs {
+	for i, proc := range cleanedProcs {
+		if len(proc) > 255 {
+			return Profile{}, errors.New("process name exceeds the RFC 1929 limit of 255 UTF-8 bytes")
+		}
+		id := i + 1
+		configs = append(configs, ProxyConfig{
+			Id:                id,
+			Name:              "Local SOCKS5 " + strconv.Itoa(id),
+			Type:              "SOCKS5",
+			Host:              host,
+			Port:              portStr,
+			Username:          proc,
+			Password:          secret,
+			SendDomainToProxy: targetDomains != "",
+		})
 		rules = append(rules, ProxyRule{
 			Name:              "Route " + proc,
 			ProcessName:       proc,
@@ -104,7 +122,7 @@ func BuildProfile(opts ProfileOptions) (Profile, error) {
 			Action:            "PROXY",
 			IsEnabled:         true,
 			LocalhostViaProxy: false,
-			ProxyConfigId:     1,
+			ProxyConfigId:     id,
 		})
 	}
 
@@ -117,21 +135,10 @@ func BuildProfile(opts ProfileOptions) (Profile, error) {
 		Language:                "en",
 		CloseToTray:             true,
 		FontZoom:                100,
-		NextProxyConfigId:       2,
-		ProxyConfigs: []ProxyConfig{
-			{
-				Id:                1,
-				Name:              "CS-Burp-Router Local SOCKS5",
-				Type:              "SOCKS5",
-				Host:              host,
-				Port:              portStr,
-				Username:          "",
-				Password:          "",
-				SendDomainToProxy: targetDomains != "",
-			},
-		},
-		ProxyRules: rules,
-		LogFilters: []any{},
+		NextProxyConfigId:       len(configs) + 1,
+		ProxyConfigs:            configs,
+		ProxyRules:              rules,
+		LogFilters:              []any{},
 	}, nil
 }
 

@@ -376,6 +376,10 @@ export function createProcessController({ apiFetch, showToast }) {
   return {
     selected: () => state.selectedProcs.slice(),
     restore(list) {
+      if (list.length === state.selectedProcs.length && list.every((name, i) => name === state.selectedProcs[i])) {
+        state.processesEdited = false;
+        return;
+      }
       if (state.processesEdited) return;
       state.selectedProcs = normalizeProcs(list);
       syncSelectedProcsUI();

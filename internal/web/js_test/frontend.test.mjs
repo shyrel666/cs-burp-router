@@ -2,8 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parsePortsString, normalizePorts } from "../static/config.js";
 import { splitTargetHostPort, normalizeTargetKey, findMatch, overrideTargets } from "../static/overrides.js";
-import { createFrameParser, parseConnectionEvent } from "../static/stream.js";
+import { createFrameParser, parseConnectionEvent, parseStreamEvent, mergeBridgeLogs, createStreamController } from "../static/stream.js";
 import { normalizeProcs } from "../static/processes.js";
+import { matchesKeyword } from "../static/table.js";
+
+test("connection search includes process, PID and existing fields", () => {
+  const rec = { processName: "Client.EXE", pid: 321, httpHost: "App.local" };
+  for (const kw of ["client.exe", "CLIENT", "321", "app.local"]) assert.ok(matchesKeyword(rec, kw));
+  assert.equal(matchesKeyword({ target: "a:80" }, "client"), false);
+  assert.equal(matchesKeyword({}, ""), true);
+});
 
 test("ports deduplicate, sort and validate boundaries", () => {
   assert.deepEqual(parsePortsString("443, 80；22 22，65535"), [22, 80, 443, 65535]);
@@ -28,6 +36,67 @@ test("split CRLF and multiline data, ignore heartbeat and malformed frames", () 
   assert.deepEqual(feed("\nevent: connections\ndata:{\"connections\":[1]}\n\n"), [{connections: []}, {connections: [1]}]);
   assert.equal(parseConnectionEvent("event: connections\ndata: invalid"), null);
   assert.equal(parseConnectionEvent("event: other\ndata: {}"), null);
+});
+
+test("multiplexed SSE tolerates split frames and preserves log windows", () => {
+  const parse = createFrameParser(parseStreamEvent);
+  const frames = [
+    ["connections", { connections: [], stats: { active: 0 } }],
+    ["bridge", { state: "Running", logs: ["一", "二"], logCount: 2 }],
+    ["policy", { burpAddr: "localhost:8080", overrides: [], bypassAll: true }],
+    ["health", { burpAddr: "localhost:8080", reachable: false }],
+  ];
+  const raw = frames.map(([type, value]) => "event: " + type + "\r\ndata: " + JSON.stringify(value) + "\r\n\r\n").join(": keepalive\n\n");
+  assert.deepEqual([...raw].flatMap(parse), frames.map(([type, value]) => ({ type, value })));
+  assert.deepEqual(parse("event: policy\ndata: {}\n\nevent: bridge\ndata: invalid\n\n"), []);
+  const logs = mergeBridgeLogs([], frames[1][1]);
+  assert.deepEqual(mergeBridgeLogs(logs, { logs: [], logCount: 2 }), ["一", "二"]);
+  assert.deepEqual(mergeBridgeLogs(logs, { logs: ["三"], logCount: 2 }), ["二", "三"]);
+  assert.deepEqual(mergeBridgeLogs(logs, { logs: ["四", "五"], logCount: 2 }), ["四", "五"]);
+  assert.deepEqual(mergeBridgeLogs(logs, { logs: [], logCount: 0 }), []);
+});
+
+test("one active stream, no polling, no stale reconnect after refresh or 401", async t => {
+  const calls = [];
+  const timers = new Map();
+  const put = (key, value) => {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    globalThis[key] = value;
+    t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
+  };
+  put("document", { hidden: false, getElementById: () => ({}) });
+  put("window", {
+    ReadableStream, AbortController, TextDecoder,
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  });
+  let expired = false;
+  let stream;
+  const ctrl = createStreamController({
+    apiFetch(path, { signal }) {
+      calls.push(path);
+      if (calls.length === 3) return { status: 401 };
+      return { ok: true, body: new ReadableStream({
+        start(controller) {
+          stream = controller;
+          signal.addEventListener("abort", () => controller.close());
+        },
+      }) };
+    },
+    showSessionError() { expired = true; },
+  });
+  const first = ctrl.connectStream();
+  const next = ctrl.connectStream();
+  await first;
+  assert.equal(timers.size, 0);
+  stream.close();
+  await next;
+  assert.equal(timers.size, 1);
+  await ctrl.connectStream();
+  assert.ok(expired);
+  await ctrl.connectStream();
+  assert.equal(timers.size, 0);
+  assert.deepEqual(calls, Array(3).fill("/api/connections/stream?initial=all"));
 });
 
 test("target before logical host, port before host, SNI before Host", () => {

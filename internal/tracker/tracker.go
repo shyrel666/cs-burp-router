@@ -38,41 +38,45 @@ const (
 
 // Record 表示单条连接的完整追踪快照。
 type Record struct {
-	ID         uint64    `json:"id"`
-	Timestamp  time.Time `json:"timestamp"`
-	ClientAddr string    `json:"clientAddr,omitempty"`
-	Target     string    `json:"target"`
-	Protocol   string    `json:"protocol"`
-	Action     string    `json:"action"`
-	Status     string    `json:"status"`
-	Error      string    `json:"error"`
-	Pinned     bool      `json:"pinned,omitempty"`
-	SNI        string    `json:"sni,omitempty"`
-	TLSVersion string    `json:"tlsVersion,omitempty"`
-	WeakTLS    bool      `json:"weakTLS,omitempty"`
-	Reason     string    `json:"reason,omitempty"`
-	HTTPHost   string    `json:"httpHost,omitempty"`
-	DurationMs int64     `json:"durationMs,omitempty"`
-	BytesUp    int64     `json:"bytesUp,omitempty"`
-	BytesDown  int64     `json:"bytesDown,omitempty"`
+	ID          uint64    `json:"id"`
+	Timestamp   time.Time `json:"timestamp"`
+	ClientAddr  string    `json:"clientAddr,omitempty"`
+	ProcessName string    `json:"processName,omitempty"`
+	PID         uint32    `json:"pid,omitempty"`
+	Target      string    `json:"target"`
+	Protocol    string    `json:"protocol"`
+	Action      string    `json:"action"`
+	Status      string    `json:"status"`
+	Error       string    `json:"error"`
+	Pinned      bool      `json:"pinned,omitempty"`
+	SNI         string    `json:"sni,omitempty"`
+	TLSVersion  string    `json:"tlsVersion,omitempty"`
+	WeakTLS     bool      `json:"weakTLS,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	HTTPHost    string    `json:"httpHost,omitempty"`
+	DurationMs  int64     `json:"durationMs,omitempty"`
+	BytesUp     int64     `json:"bytesUp,omitempty"`
+	BytesDown   int64     `json:"bytesDown,omitempty"`
 }
 
 // StartEntry 定义新连接进入路由阶段时写入追踪器的初始字段。
 type StartEntry struct {
-	Timestamp  time.Time
-	ClientAddr string
-	Target     string
-	Protocol   string
-	Action     string
-	Pinned     bool
-	SNI        string
-	TLSVersion string
-	WeakTLS    bool
-	Reason     string
-	HTTPHost   string
-	DurationMs int64
-	BytesUp    int64
-	BytesDown  int64
+	Timestamp   time.Time
+	ClientAddr  string
+	ProcessName string
+	PID         uint32
+	Target      string
+	Protocol    string
+	Action      string
+	Pinned      bool
+	SNI         string
+	TLSVersion  string
+	WeakTLS     bool
+	Reason      string
+	HTTPHost    string
+	DurationMs  int64
+	BytesUp     int64
+	BytesDown   int64
 }
 
 // FinishStats 表示连接结束时的耗时及双向流量。
@@ -171,23 +175,25 @@ func (t *Tracker) Start(entry StartEntry) uint64 {
 		t.stats.DirectTotal++
 	}
 	t.buf[t.head] = Record{
-		Reason:     entry.Reason,
-		HTTPHost:   entry.HTTPHost,
-		DurationMs: entry.DurationMs,
-		BytesUp:    entry.BytesUp,
-		BytesDown:  entry.BytesDown,
-		ID:         id,
-		Timestamp:  ts,
-		ClientAddr: entry.ClientAddr,
-		Target:     entry.Target,
-		Protocol:   entry.Protocol,
-		Action:     entry.Action,
-		Status:     StatusActive,
-		Error:      "",
-		Pinned:     entry.Pinned,
-		SNI:        entry.SNI,
-		TLSVersion: entry.TLSVersion,
-		WeakTLS:    entry.WeakTLS,
+		Reason:      entry.Reason,
+		HTTPHost:    entry.HTTPHost,
+		DurationMs:  entry.DurationMs,
+		BytesUp:     entry.BytesUp,
+		BytesDown:   entry.BytesDown,
+		ID:          id,
+		Timestamp:   ts,
+		ClientAddr:  entry.ClientAddr,
+		ProcessName: entry.ProcessName,
+		PID:         entry.PID,
+		Target:      entry.Target,
+		Protocol:    entry.Protocol,
+		Action:      entry.Action,
+		Status:      StatusActive,
+		Error:       "",
+		Pinned:      entry.Pinned,
+		SNI:         entry.SNI,
+		TLSVersion:  entry.TLSVersion,
+		WeakTLS:     entry.WeakTLS,
 	}
 	t.byID[id] = t.head
 	t.head = (t.head + 1) % t.capacity

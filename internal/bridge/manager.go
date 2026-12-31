@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"bufio"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,6 +58,8 @@ type StatusSnapshot struct {
 	PID           int      `json:"pid"`
 	LastError     string   `json:"lastError"`
 	Logs          []string `json:"logs"`
+	LogCursor     uint64   `json:"logCursor"`
+	LogCount      int      `json:"logCount"`
 }
 
 // StartOptions 定义启动或热重启 ProxyBridge 时的参数。
@@ -84,6 +88,8 @@ type LogBuffer struct {
 	buf      []string
 	head     int
 	count    int
+	cursor   uint64
+	onChange func()
 }
 
 // NewLogBuffer 创建指定行数上限的环形日志缓冲区。
@@ -100,27 +106,39 @@ func NewLogBuffer(capacity int) *LogBuffer {
 // Append 追加一行日志，超出容量时自动覆盖最早一行。
 func (b *LogBuffer) Append(line string) {
 	b.mu.Lock()
+	b.cursor++
 	b.buf[b.head] = line
 	b.head = (b.head + 1) % b.capacity
 	if b.count < b.capacity {
 		b.count++
 	}
 	b.mu.Unlock()
+	if b.onChange != nil {
+		b.onChange()
+	}
 }
 
 // Lines 按时间正序（从旧到新）返回缓冲区内所有日志行的副本。
 func (b *LogBuffer) Lines() []string {
+	lines, _, _ := b.since(0)
+	return lines
+}
+
+// since returns at most one ring. If the reader fell behind, the retained
+// lines replace its whole window. The cursor and count describe this read.
+func (b *LogBuffer) since(after uint64) ([]string, uint64, int) {
 	b.mu.RLock()
-	out := make([]string, b.count)
-	start := 0
-	if b.count == b.capacity {
-		start = b.head
+	defer b.mu.RUnlock()
+	n := b.count
+	if after <= b.cursor {
+		n = int(min(uint64(n), b.cursor-after))
 	}
-	for i := 0; i < b.count; i++ {
+	out := make([]string, n)
+	start := b.head + b.capacity - n
+	for i := range out {
 		out[i] = b.buf[(start+i)%b.capacity]
 	}
-	b.mu.RUnlock()
-	return out
+	return out, b.cursor, b.count
 }
 
 // Clear 清空日志缓冲区。
@@ -129,7 +147,11 @@ func (b *LogBuffer) Clear() {
 	clear(b.buf)
 	b.head = 0
 	b.count = 0
+	b.cursor++
 	b.mu.Unlock()
+	if b.onChange != nil {
+		b.onChange()
+	}
 }
 
 // ManagerConfig 定义 ProxyBridge 子进程托管器的配置。
@@ -159,6 +181,7 @@ type ManagerConfig struct {
 }
 
 type runningInstance struct {
+	secret      string
 	proc        ManagedProcess
 	profilePath string
 	stopping    atomic.Bool
@@ -182,6 +205,8 @@ type Manager struct {
 	skipBinaryLookup bool
 	logger           *log.Logger
 	logs             *LogBuffer
+	subMu            sync.Mutex
+	subs             map[chan struct{}]struct{}
 
 	opMu   sync.Mutex
 	closed bool
@@ -195,6 +220,8 @@ type Manager struct {
 	pid           int
 	lastError     string
 	current       *runningInstance
+	pendingSecret string
+	pendingProcs  []string
 }
 
 // NewManager 创建并发安全的 ProxyBridge 进程托管器。
@@ -232,7 +259,8 @@ func NewManager(cfg ManagerConfig) *Manager {
 		socksAddr = "127.0.0.1:10808"
 	}
 
-	return &Manager{
+	m := &Manager{
+		subs:             make(map[chan struct{}]struct{}),
 		customBin:        cfg.BinaryPath,
 		socksAddr:        socksAddr,
 		tempDir:          cfg.TempDir,
@@ -251,6 +279,8 @@ func NewManager(cfg ManagerConfig) *Manager {
 		targetDomains:    "*",
 		resolvedBin:      resolved,
 	}
+	m.logs.onChange = m.notify
+	return m
 }
 
 // ResolveBinaryPath 按优先级定位 ProxyBridge_CLI.exe：
@@ -335,8 +365,62 @@ func (m *Manager) Shutdown() error {
 	return m.stopLocked()
 }
 
-// Status 返回当前托管状态、目标进程、CLI 路径、PID 及最近 200 行日志快照（并发安全）。
+// AuthenticateClient accepts only an exact executable name from the live
+// (or starting) profile. Neither the temporary credential nor the profile is part of Status.
+func (m *Manager) AuthenticateClient(name, password string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if inst := m.current; inst != nil && !inst.stopping.Load() && inst.secret != "" {
+		return subtle.ConstantTimeCompare([]byte(password), []byte(inst.secret)) == 1 &&
+			slices.Contains(m.processes, name)
+	}
+	return m.pendingSecret != "" &&
+		subtle.ConstantTimeCompare([]byte(password), []byte(m.pendingSecret)) == 1 &&
+		slices.Contains(m.pendingProcs, name)
+}
+
+// ResolveClient excludes the running bridge itself from SOCKS client identities.
+func (m *Manager) ResolveClient(clientAddr, serverAddr string) (uint32, string) {
+	pid, name := ResolveLocalTCPClient(clientAddr, serverAddr)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if pid != 0 && pid == uint32(m.pid) {
+		return 0, ""
+	}
+	return pid, name
+}
+
+// Subscribe signals changes, coalescing bursts without blocking CLI output.
+func (m *Manager) Subscribe() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	m.subMu.Lock()
+	m.subs[ch] = struct{}{}
+	m.subMu.Unlock()
+	return ch, func() {
+		m.subMu.Lock()
+		delete(m.subs, ch)
+		m.subMu.Unlock()
+	}
+}
+
+func (m *Manager) notify() {
+	m.subMu.Lock()
+	defer m.subMu.Unlock()
+	for ch := range m.subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Status returns the complete retained log window for REST clients.
 func (m *Manager) Status() StatusSnapshot {
+	return m.StatusSince(0)
+}
+
+// StatusSince returns full state but only log lines newer than the cursor.
+func (m *Manager) StatusSince(after uint64) StatusSnapshot {
 	m.mu.RLock()
 	procs := make([]string, len(m.processes))
 	copy(procs, m.processes)
@@ -352,10 +436,7 @@ func (m *Manager) Status() StatusSnapshot {
 	}
 	m.mu.RUnlock()
 
-	snap.Logs = m.logs.Lines()
-	if snap.Logs == nil {
-		snap.Logs = []string{}
-	}
+	snap.Logs, snap.LogCursor, snap.LogCount = m.logs.since(after)
 	return snap
 }
 
@@ -422,9 +503,19 @@ func (m *Manager) startLocked(opts StartOptions, restart bool) error {
 		}
 	}
 
+	secret := profile.ProxyConfigs[0].Password
+	m.mu.Lock()
+	m.pendingSecret = secret
+	m.pendingProcs = cleanedProcs
+	m.mu.Unlock()
+
 	args := []string{"--profile", profilePath, "--verbose", strconv.Itoa(m.verboseLevel)}
 	proc, err := m.runner(binPath, args)
 	if err != nil {
+		m.mu.Lock()
+		m.pendingSecret = ""
+		m.pendingProcs = nil
+		m.mu.Unlock()
 		_ = os.Remove(profilePath)
 		startErr := fmt.Errorf("start ProxyBridge_CLI: %w", err)
 		m.setErrorState(startErr)
@@ -432,6 +523,7 @@ func (m *Manager) startLocked(opts StartOptions, restart bool) error {
 	}
 
 	inst := &runningInstance{
+		secret:      secret,
 		proc:        proc,
 		profilePath: profilePath,
 		doneCh:      make(chan struct{}),
@@ -447,6 +539,8 @@ func (m *Manager) startLocked(opts StartOptions, restart bool) error {
 
 	m.mu.Lock()
 	m.current = inst
+	m.pendingSecret = ""
+	m.pendingProcs = nil
 	if m.waitForReady {
 		m.state = StateStarting
 	} else {
@@ -459,6 +553,7 @@ func (m *Manager) startLocked(opts StartOptions, restart bool) error {
 	m.pid = proc.PID()
 	m.lastError = ""
 	m.mu.Unlock()
+	m.notify()
 
 	ready := make(chan struct{}, 1)
 	stdout, stderr := proc.Stdout(), proc.Stderr()
@@ -512,6 +607,7 @@ func (m *Manager) startLocked(opts StartOptions, restart bool) error {
 			}
 		}
 		m.mu.Unlock()
+		m.notify()
 	}(inst)
 
 	if m.waitForReady {
@@ -532,6 +628,7 @@ func (m *Manager) waitUntilReady(inst *runningInstance, ready <-chan struct{}) e
 		if m.current == inst {
 			m.state = StateRunning
 			m.mu.Unlock()
+			m.notify()
 			return nil
 		}
 		m.mu.Unlock()
@@ -564,11 +661,15 @@ func (m *Manager) stopLocked() error {
 
 	if inst == nil {
 		m.mu.Lock()
+		changed := m.state != StateStopped
 		m.state = StateStopped
 		m.pid = 0
 		m.profilePath = ""
 		m.lastError = ""
 		m.mu.Unlock()
+		if changed {
+			m.notify()
+		}
 		return nil
 	}
 

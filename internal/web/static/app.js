@@ -14,7 +14,6 @@ const overridesCtrl = createOverridesController({
   onChanged: () => table.renderConnections(),
 });
 const table = createTableController({ ...api, overridesCtrl });
-const stream = createStreamController({ ...api, applySnapshot: table.applySnapshot });
 const bridge = createBridgeController({
   ...api, processCtrl,
   getDomains: () => config.getDomains(),
@@ -30,6 +29,26 @@ const config = createConfigController({
   fetchCertStatus: cert.fetchCertStatus,
   fetchBridgeStatus: bridge.fetchBridgeStatus,
   restoreBridge: bridge.restoreBridge,
+});
+const stream = createStreamController({
+  ...api,
+  applySnapshot: table.applySnapshot,
+  applyBridgeStatus: bridge.applyBridgeStatus,
+  applyHealth: config.applyHealth,
+  applyPolicy(snapshot) {
+    config.applyConfigToUI(snapshot);
+    overridesCtrl.applyOverrides(snapshot.overrides);
+  },
+  async alignOnce() {
+    if (!await config.loadConfig()) return;
+    bridge.fetchBridgeStatus();
+    overridesCtrl.fetchOverrides();
+    config.fetchHealth();
+    try {
+      const resp = await api.apiFetch("/api/connections");
+      if (resp.ok) table.applySnapshot(await resp.json());
+    } catch (_) {}
+  },
 });
 
 const els = {
@@ -82,11 +101,10 @@ initTheme();
 if (!api.hasSession) {
   api.showSessionError();
 } else if (await config.loadConfig()) {
-  bridge.fetchBridgeStatus();
-  cert.fetchCertStatus();
-  overridesCtrl.fetchOverrides();
   processCtrl.refreshProcessMetaQuietly();
-  window.setInterval(bridge.fetchBridgeStatus, 2000);
-  window.setInterval(config.fetchHealth, 5000);
+  // Replacing the stream takes one fresh baseline, even after a suspended tab.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") stream.connectStream();
+  });
   stream.connectStream();
 }

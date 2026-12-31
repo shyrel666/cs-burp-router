@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -172,6 +173,14 @@ func TestRunWebSOCKSRestart(t *testing.T) {
 	}
 	if list.Capacity != 42 || list.Connections[0].HTTPHost != "example.test" || list.Connections[0].Reason != "override-burp" || list.Connections[1].Reason != "override-host-direct" || list.Connections[1].BytesDown == 0 {
 		t.Fatalf("%+v", list)
+	}
+	if runtime.GOOS == "windows" {
+		exe, err := os.Executable()
+		for _, rec := range list.Connections {
+			if err != nil || rec.PID != uint32(os.Getpid()) || rec.ProcessName != filepath.Base(exe) {
+				t.Fatalf("SOCKS attribution: %+v, want %d %q", rec, os.Getpid(), exe)
+			}
+		}
 	}
 	d.api(t, "DELETE", fmt.Sprintf("overrides?target=127.0.0.1:%d", port), "", nil)
 	d.api(t, "POST", "config", `{"bypassAll":true,"directPorts":[25,22,25]}`, nil)

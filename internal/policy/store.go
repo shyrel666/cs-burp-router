@@ -97,7 +97,8 @@ func (n *Snapshot) setPorts(ports []uint16) {
 func (s *Store) Update(u Update) (*Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n := *s.Snapshot()
+	prev := s.Snapshot()
+	n := *prev
 	if u.BurpAddr != nil {
 		addr, err := netutil.ValidateHostPort(*u.BurpAddr)
 		if err != nil {
@@ -114,8 +115,10 @@ func (s *Store) Update(u Update) (*Snapshot, error) {
 	if u.BypassAll != nil {
 		n.BypassAll = *u.BypassAll
 	}
-	if err := s.publish(&n); err != nil {
-		return s.Snapshot(), err
+	// A bypass switch must work even when the portable directory is read-only.
+	persist := n.BurpAddr != prev.BurpAddr || !slices.Equal(n.SortedPorts, prev.SortedPorts)
+	if err := s.publish(&n, persist); err != nil {
+		return prev, err
 	}
 	return &n, nil
 }
@@ -170,7 +173,7 @@ func (s *Store) ClearOverrides() error {
 func (s *Store) replaceRules(rules map[string]RouteAction) error {
 	n := *s.Snapshot()
 	n.setRules(rules)
-	return s.publish(&n)
+	return s.publish(&n, true)
 }
 
 func (n *Snapshot) setRules(rules map[string]RouteAction) {
@@ -183,8 +186,8 @@ func (n *Snapshot) setRules(rules map[string]RouteAction) {
 }
 
 // publish is called with the write mutex held. Slow subscribers coalesce.
-func (s *Store) publish(n *Snapshot) error {
-	if s.path != "" {
+func (s *Store) publish(n *Snapshot, persist bool) error {
+	if persist && s.path != "" {
 		if err := save(s.path, n); err != nil {
 			return fmt.Errorf("%w: %w", ErrPersist, err)
 		}

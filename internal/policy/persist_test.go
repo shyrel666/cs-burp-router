@@ -63,6 +63,24 @@ func TestPortableConfig(t *testing.T) {
 	}
 }
 
+func TestBypassWithoutWritableConfig(t *testing.T) {
+	// A missing parent makes CreateTemp fail even with administrator privileges.
+	s := Open(filepath.Join(t.TempDir(), "missing", DefaultFilename), Defaults())
+	ch, unsub := s.Subscribe()
+	defer unsub()
+	for _, u := range []Update{{BypassAll: new(true)}, {BypassAll: new(false), DirectPorts: new(DefaultDirectPorts())}} {
+		n, err := s.Update(u)
+		if err != nil || n.BypassAll != *u.BypassAll || s.Snapshot() != n || len(ch) != 1 {
+			t.Fatal(n, err)
+		}
+		<-ch
+	}
+	prev := s.Snapshot()
+	if n, err := s.Update(Update{BypassAll: new(true), BurpAddr: new("localhost:8081")}); !errors.Is(err, ErrPersist) || n != prev || s.Snapshot() != prev || len(ch) != 0 {
+		t.Fatal("mixed update must fail atomically", n, err)
+	}
+}
+
 func TestBadFiles(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	for _, raw := range []string{"{", "null", `{"version":2}`, `{"version":1,"burpAddr":"bad"}`, `{"version":1,"capacity":-1}`, `{"version":1,"overrides":[{"target":"x","action":"bad"}]}`} {

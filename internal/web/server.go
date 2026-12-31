@@ -31,7 +31,6 @@ import (
 // DefaultListenAddr 是本地实时连接看板 Web 服务默认监听地址。
 const DefaultListenAddr = "127.0.0.1:18080"
 
-const streamWriteTimeout = 3 * time.Second
 const defaultStreamCoalesceWindow = 80 * time.Millisecond
 
 //go:embed static/*
@@ -146,6 +145,7 @@ type Server struct {
 	actualAddr string
 	httpServer *http.Server
 	handler    http.Handler
+	pending    map[net.Conn]struct{}
 }
 
 // NewServer 根据配置创建 Web 看板服务端。
@@ -275,9 +275,11 @@ func NewServer(cfg Config) *Server {
 	})
 
 	s.handler = s.authorizeAPI(mux)
+	s.pending = make(map[net.Conn]struct{})
 	s.httpServer = &http.Server{
 		Addr:              listenAddr,
 		Handler:           s.handler,
+		ConnState:         s.trackPending,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       30 * time.Second,
@@ -366,12 +368,33 @@ func (s *Server) Serve(ln net.Listener) error {
 	return nil
 }
 
+// net/http waits for the first header on speculative browser connections.
+// Close only unused sockets during shutdown. Active requests drain normally.
+func (s *Server) trackPending(c net.Conn, state http.ConnState) {
+	if state == http.StateIdle {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if state != http.StateNew {
+		delete(s.pending, c)
+	} else if s.ctx.Err() != nil {
+		_ = c.Close()
+	} else {
+		s.pending[c] = struct{}{}
+	}
+}
+
 // Shutdown 优雅关闭 Web 服务（先通知所有 SSE 长连接退出，再关闭 HTTP Server）。
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.cancel()
-	s.mu.RLock()
+	s.mu.Lock()
+	for conn := range s.pending {
+		_ = conn.Close()
+	}
+	clear(s.pending)
 	httpSrv := s.httpServer
-	s.mu.RUnlock()
+	s.mu.Unlock()
 	return httpSrv.Shutdown(ctx)
 }
 
@@ -415,86 +438,6 @@ func (s *Server) connectionsSnapshot() ConnectionsResponse {
 		Total:       len(list),
 		Capacity:    s.tracker.Capacity(),
 		Stats:       &stats,
-	}
-}
-
-func (s *Server) handleConnectionsStream(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeErrorJSON(w, http.StatusMethodNotAllowed, "only GET is allowed")
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-
-	notifyCh, unsubscribe := s.tracker.Subscribe()
-	defer unsubscribe()
-
-	controller := http.NewResponseController(w)
-	writeEvent := func(event string) error {
-		if err := controller.SetWriteDeadline(time.Now().Add(streamWriteTimeout)); err != nil {
-			return err
-		}
-		if _, err := io.WriteString(w, event); err != nil {
-			return err
-		}
-		if err := controller.Flush(); err != nil {
-			return err
-		}
-		return controller.SetWriteDeadline(time.Time{})
-	}
-
-	sendSnapshot := func() error {
-		payload, err := json.Marshal(s.connectionsSnapshot())
-		if err != nil {
-			return err
-		}
-		return writeEvent("event: connections\ndata: " + string(payload) + "\n\n")
-	}
-
-	if err := sendSnapshot(); err != nil {
-		return
-	}
-
-	heartbeat := time.NewTicker(15 * time.Second)
-	defer heartbeat.Stop()
-	lastSent := time.Now()
-	timer := time.NewTimer(s.streamCoalesceWindow)
-	timer.Stop()
-	defer timer.Stop()
-	var flush <-chan time.Time
-	updates := notifyCh
-
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-s.ctx.Done():
-			return
-		case <-updates:
-			if remaining := s.streamCoalesceWindow - time.Since(lastSent); remaining > 0 {
-				// 等待补推期间停读单槽通知，突发事件无需逐个唤醒处理。
-				timer.Reset(remaining)
-				flush, updates = timer.C, nil
-				continue
-			}
-		case <-flush:
-			flush, updates = nil, notifyCh
-			// 只合并快照前的通知，序列化期间的新变更留到下一帧。
-			select {
-			case <-notifyCh:
-			default:
-			}
-		case <-heartbeat.C:
-			if err := writeEvent(": keepalive\n\n"); err != nil {
-				return
-			}
-			continue
-		}
-		if err := sendSnapshot(); err != nil {
-			return
-		}
-		lastSent = time.Now()
 	}
 }
 

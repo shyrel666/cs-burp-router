@@ -102,7 +102,7 @@ func (s *Store) SetBridge(b BridgeConfig) error {
 	n := *s.Snapshot()
 	n.Bridge = b
 	n.Bridge.Processes = slices.Clone(b.Processes)
-	return s.publish(&n)
+	return s.publish(&n, true)
 }
 
 func save(path string, n *Snapshot) error {

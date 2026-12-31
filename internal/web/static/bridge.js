@@ -4,7 +4,6 @@ export function createBridgeController({ apiFetch, showToast, copyText, processC
     bridgePID: 0,
     bridgeIsAdmin: null,
     bridgeRequestPending: false,
-    bridgeHydrated: false,
     lastLogsText: "",
   };
   const els = {
@@ -103,7 +102,7 @@ export function createBridgeController({ apiFetch, showToast, copyText, processC
     }
     syncBridgeButtons();
 
-    restoreBridge(st);
+    if (st.state === "Running") restoreBridge(st);
 
     if (st.lastError) {
       els.bridgeErrorBar.textContent = st.lastError;
@@ -136,7 +135,6 @@ export function createBridgeController({ apiFetch, showToast, copyText, processC
       els.procAddInput.focus();
       return;
     }
-    state.bridgeHydrated = true;
     els.procPickerDrawer.classList.add("hidden");
     state.bridgeRequestPending = true;
     syncBridgeButtons();
@@ -194,11 +192,9 @@ export function createBridgeController({ apiFetch, showToast, copyText, processC
 
 
   function restoreBridge(st) {
-    if (state.bridgeHydrated) return;
     if (st.processes?.length) processCtrl.restore(st.processes);
     restoreDomains(st.targetDomains);
-    state.bridgeHydrated = Boolean(st.processes?.length || st.state === "Running");
   }
 
-  return { fetchBridgeStatus, restoreBridge };
+  return { fetchBridgeStatus, applyBridgeStatus, restoreBridge };
 }

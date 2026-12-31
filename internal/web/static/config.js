@@ -122,19 +122,22 @@ export function createConfigController({
   function closeSheets() {
     openSheet(null);
   }
-  function updateDirtyIndicator() {
-    const curBurp = els.burpAddrInput.value.trim();
-    let curPortsKey = state.portsList.join(",");
+  function portsKey() {
     if (state.rawPortsMode) {
       try {
-        curPortsKey = parsePortsString(els.directPortsInput.value).join(",");
+        return parsePortsString(els.directPortsInput.value).join(",");
       } catch (_) {
-        curPortsKey = "__invalid__";
+        return "__invalid__";
       }
     }
+    return state.portsList.join(",");
+  }
+
+  function updateDirtyIndicator() {
+    const curBurp = els.burpAddrInput.value.trim();
     const dirty =
       (state.savedBurpAddr !== "" && curBurp !== state.savedBurpAddr) ||
-      curPortsKey !== state.savedPortsKey;
+      portsKey() !== state.savedPortsKey;
     els.dirtyDot.classList.toggle("hidden", !dirty);
   }
 
@@ -186,23 +189,27 @@ export function createConfigController({
     }
   }
 
-  async function fetchHealth() {
+  function applyHealth(status) {
     const dot = document.getElementById("burpHealth");
-    try {
-      const resp = await apiFetch("/api/health");
-      if (!resp.ok) throw new Error();
-      const status = await resp.json();
+    if (status) {
       if (status.burpAddr !== state.savedBurpAddr) return;
       dot.className = "burp-health " + (status.reachable ? "online" : "offline");
       dot.title = status.reachable ? "Burp 端口可连接" : "无法连接 Burp，请检查监听地址";
-    } catch {
+    } else {
       dot.className = "burp-health";
-      dot.title = "暂时无法检查 Burp 连接";
+      dot.title = "等待 Burp 连接状态";
     }
     dot.setAttribute("aria-label", dot.title);
   }
 
-  function applyConfigToUI(cfg) {
+  async function fetchHealth() {
+    try {
+      const resp = await apiFetch("/api/health");
+      if (resp.ok) applyHealth(await resp.json());
+    } catch (_) {}
+  }
+
+  function applyConfigToUI(cfg, saved = false) {
     if (!cfg) return;
     if (cfg.bridge?.processes?.length) restoreBridge(cfg.bridge);
     const socks = cfg.socksListenAddr || "127.0.0.1:10808";
@@ -210,21 +217,25 @@ export function createConfigController({
     if (els.emptySocksCode) els.emptySocksCode.textContent = socks;
 
     const burp = cfg.burpAddr || "";
-    state.savedBurpAddr = burp;
-    fetchHealth();
-    els.burpAddrTopDisplay.textContent = burp || "-";
-    if (document.activeElement !== els.burpAddrInput) {
+    const oldBurp = state.savedBurpAddr;
+    // Preserve unsaved drafts when a different tab changes a rule or mode.
+    if (saved || !oldBurp || els.burpAddrInput.value.trim() === oldBurp) {
       els.burpAddrInput.value = burp;
+    }
+    els.burpAddrTopDisplay.textContent = burp || "-";
+    if (burp !== oldBurp) {
+      state.savedBurpAddr = burp;
+      applyHealth(null);
+      fetchCertStatus();
     }
 
     const ports = Array.isArray(cfg.directPorts) ? normalizePorts(cfg.directPorts) : [];
+    const restorePorts = saved || !oldBurp ||
+      (portsKey() === state.savedPortsKey && state.savedPortsKey !== ports.join(","));
     state.savedPortsKey = ports.join(",");
     els.portsCountSummary.textContent = ports.length + " 端口直连";
 
-    if (
-      document.activeElement !== els.directPortsInput &&
-      document.activeElement !== els.portAddInput
-    ) {
+    if (restorePorts) {
       state.portsList = ports;
       syncPortsUI();
     } else {
@@ -262,8 +273,7 @@ export function createConfigController({
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || "保存失败");
-      applyConfigToUI(data);
-      fetchCertStatus();
+      applyConfigToUI(data, fromSheet);
       if (fromSheet) {
         showSheetFeedback(msg || "更改已保存并生效", false);
       } else {
@@ -279,6 +289,7 @@ export function createConfigController({
   }
 
   function restoreDomains(val) {
+    if (state.targetDomains === val) state.targetDomainsEdited = false;
     if (!state.targetDomainsEdited && typeof val === "string") setTargetDomainStrategy(val);
   }
 
@@ -422,7 +433,7 @@ export function createConfigController({
   });
 
 
-  return { loadConfig, fetchHealth, openSheet, closeSheets, restoreDomains,
+  return { loadConfig, applyConfigToUI, fetchHealth, applyHealth, openSheet, closeSheets, restoreDomains,
     getBurpAddr: () => state.savedBurpAddr,
     getDomains: () => state.targetDomains,
     isOpen: () => Boolean(state.activeSheet) };

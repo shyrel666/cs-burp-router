@@ -312,6 +312,7 @@ export function createOverridesController({ apiFetch, showToast, onChanged }) {
   }
 
   return {
+    applyOverrides,
     fetchOverrides,
     setOverride,
     deleteOverride,

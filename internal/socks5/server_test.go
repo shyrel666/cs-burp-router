@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -808,5 +809,75 @@ func TestConnStatsAndHTTPHost(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("no end stats")
+	}
+}
+
+func TestRFC1929AndAnonymousAttribution(t *testing.T) {
+	events := make(chan ConnStartEvent, 8)
+	srv := startTestSOCKS5Server(t, Config{
+		AuthenticateClient: func(name, password string) bool { return name == "app.exe" && password == "good" },
+		ResolveClient:      func(string, string) (uint32, string) { return 42, "local.exe" },
+		Hooks:              LifecycleHooks{OnConnStart: func(ev ConnStartEvent) uint64 { events <- ev; return 1 }},
+	})
+	port := netip.MustParseAddrPort(srv.Addr()).Port()
+	for _, tc := range []struct {
+		name string
+		auth string
+		want byte
+	}{
+		{"dual-method", "\x01\x07app.exe\x04good", 0},
+		{"wrong-password", "\x01\x07app.exe\x04nope", 1},
+		{"unlisted-process", "\x01\x07bad.exe\x04good", 1},
+		{"version", "\x02\x01", 1},
+		{"empty-name", "\x01\x00", 1},
+		{"empty-password", "\x01\x07app.exe\x00", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := net.DialTimeout("tcp", srv.Addr(), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(2 * time.Second))
+			exchange := func(req []byte, want ...byte) {
+				t.Helper()
+				if _, err := c.Write(req); err != nil {
+					t.Fatal(err)
+				}
+				b := make([]byte, len(want))
+				if _, err := io.ReadFull(c, b); err != nil || !bytes.Equal(b, want) {
+					t.Fatalf("got %x, want %x (%v)", b, want, err)
+				}
+			}
+			exchange([]byte{5, 2, 0, 2}, 5, 2)
+			exchange([]byte(tc.auth), 1, tc.want)
+			if tc.want != 0 {
+				var b [1]byte
+				if _, err := c.Read(b[:]); err != io.EOF {
+					t.Fatalf("expected close, got %v", err)
+				}
+				return
+			}
+			// Reject a self-loop after authentication, retaining its verified identity.
+			exchange(binary.BigEndian.AppendUint16([]byte{5, 1, 0, 1, 127, 0, 0, 1}, port), 5, repNotAllowed, 0, 1, 0, 0, 0, 0, 0, 0)
+			select {
+			case ev := <-events:
+				if ev.PID != 0 || ev.ProcessName != "app.exe" {
+					t.Fatal(ev)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("no attributed record")
+			}
+		})
+	}
+	c, code := socks5ConnectClient(t, srv.Addr(), atypIPv4, "127.0.0.1", port)
+	defer c.Close()
+	select {
+	case ev := <-events:
+		if code != repNotAllowed || ev.PID != 42 || ev.ProcessName != "local.exe" {
+			t.Fatal(ev, code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("anonymous client not resolved")
 	}
 }

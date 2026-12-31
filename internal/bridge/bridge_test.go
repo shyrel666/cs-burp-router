@@ -42,7 +42,7 @@ func TestBuildProfileJSONSchemaAndTypes(t *testing.T) {
 	}
 
 	cfgs, ok := doc["ProxyConfigs"].([]any)
-	if !ok || len(cfgs) != 1 {
+	if !ok || len(cfgs) != 2 || doc["NextProxyConfigId"] != float64(3) {
 		t.Fatalf("ProxyConfigs invalid: %v", doc["ProxyConfigs"])
 	}
 	cfg0 := cfgs[0].(map[string]any)
@@ -82,8 +82,11 @@ func TestBuildProfileJSONSchemaAndTypes(t *testing.T) {
 		if !isBool || localhostViaProxy != false {
 			t.Fatalf("rule[%d].LocalhostViaProxy = %v, want false", i, r["LocalhostViaProxy"])
 		}
-		if r["ProxyConfigId"] != float64(1) {
-			t.Fatalf("rule[%d].ProxyConfigId = %v, want 1", i, r["ProxyConfigId"])
+		cfg := cfgs[i].(map[string]any)
+		if r["ProxyConfigId"] != float64(i+1) || cfg["Id"] != r["ProxyConfigId"] ||
+			cfg["Username"] != wantProcs[i] || cfg["Password"] == "" || cfg["Password"] != cfg0["Password"] ||
+			cfg["Host"] != cfg0["Host"] || cfg["Port"] != cfg0["Port"] {
+			t.Fatalf("rule[%d] missing per-process credentials or binding", i)
 		}
 		if r["TargetHosts"] != "*" || r["TargetPorts"] != "*" || r["TargetDomains"] != "*" {
 			t.Fatalf("rule[%d] unexpected target wildcards: %v", i, r)
@@ -121,6 +124,9 @@ func TestBuildProfileJSONSchemaAndTypes(t *testing.T) {
 
 func TestProfileLimitsAndLiteralExecutableNames(t *testing.T) {
 	const socksAddr = "127.0.0.1:10808"
+	if _, err := BuildProfile(ProfileOptions{SocksAddr: socksAddr, Processes: []string{strings.Repeat("名", 84) + ".exe"}}); err == nil {
+		t.Fatal("expected RFC 1929 byte length error")
+	}
 	for _, name := range []string{
 		"*", "tool*.exe", "ANY", "app\x00.exe", "script.cmd", "one.exe;two.exe", "one.exe,two.exe",
 		`C:\Program Files\app.exe`, `C:app.exe`, `folder\app.exe`, `folder/app.exe`, `app.exe\`, `..\app.exe`,
@@ -285,6 +291,18 @@ func TestManagerLifecycleDuplicateStartRestartAndLogs(t *testing.T) {
 		t.Fatalf("unexpected status after Start: %+v", st1)
 	}
 	firstProfile := st1.ProfilePath
+	data, err := os.ReadFile(firstProfile)
+	var profile Profile
+	if err != nil || json.Unmarshal(data, &profile) != nil || len(profile.ProxyConfigs) != 2 {
+		t.Fatal("cannot read generated profile", err)
+	}
+	password := profile.ProxyConfigs[1].Password
+	public, _ := json.Marshal(st1)
+	if !mgr.AuthenticateClient("java.exe", password) || !mgr.AuthenticateClient("client.exe", password) ||
+		mgr.AuthenticateClient("other.exe", password) || mgr.AuthenticateClient("java.exe", "wrong") ||
+		strings.Contains(string(public), password) {
+		t.Fatal("invalid profile credential handling")
+	}
 
 	// 2. 重复调用 Start 必须返回 ErrAlreadyRunning 且不得额外拉起进程
 	if err := mgr.Start([]string{"other.exe"}); !errors.Is(err, ErrAlreadyRunning) {
@@ -308,6 +326,9 @@ func TestManagerLifecycleDuplicateStartRestartAndLogs(t *testing.T) {
 		t.Fatalf("unexpected status after Restart: %+v", st2)
 	}
 	secondProfile := st2.ProfilePath
+	if mgr.AuthenticateClient("navicat.exe", password) || mgr.AuthenticateClient("java.exe", password) {
+		t.Fatal("credential reused after restart")
+	}
 
 	// 等待异步日志流写入完成并并发调用 Status() 检查无数据竞争
 	deadline := time.Now().Add(time.Second)
@@ -740,5 +761,103 @@ func TestProcessScanCancellation(t *testing.T) {
 		if !errors.Is(err, context.Canceled) || time.Since(start) > time.Second {
 			t.Fatalf("early=%v: scan took %v, err=%v", early, time.Since(start), err)
 		}
+	}
+}
+
+func TestSubscribeAndLogCursor(t *testing.T) {
+	m := NewManager(ManagerConfig{LogCapacity: 3, SkipBinaryLookup: true})
+	first, unsubscribe := m.Subscribe()
+	second, stop := m.Subscribe()
+	defer stop()
+	for _, line := range []string{"one", "two", "three"} {
+		m.logs.Append(line)
+	}
+	if len(first) != 1 || len(second) != 1 {
+		t.Fatal("burst not coalesced")
+	}
+	unsubscribe()
+	unsubscribe()
+	<-first
+	<-second
+	st := m.Status()
+	if st.LogCount != 3 || st.LogCursor != 3 || strings.Join(st.Logs, ",") != "one,two,three" {
+		t.Fatal(st)
+	}
+	m.captureStream("[stdout] ", strings.NewReader("four\n"), nil)
+	if len(first) != 0 || len(second) != 1 {
+		t.Fatal("unexpected recipients")
+	}
+	delta := m.StatusSince(st.LogCursor)
+	if delta.LogCount != 3 || delta.LogCursor != 4 || strings.Join(delta.Logs, ",") != "[stdout] four" {
+		t.Fatal(delta)
+	}
+	if logs := m.StatusSince(delta.LogCursor).Logs; logs == nil || len(logs) != 0 {
+		t.Fatal(logs)
+	}
+	if logs := m.StatusSince(0).Logs; strings.Join(logs, ",") != "two,three,[stdout] four" {
+		t.Fatal(logs)
+	}
+	m.logs.Clear()
+	if cleared := m.StatusSince(delta.LogCursor); cleared.LogCount != 0 || len(cleared.Logs) != 0 {
+		t.Fatal(cleared)
+	}
+	<-second
+	m.setErrorState(errors.New("start failure"))
+	if len(second) != 1 || m.Status().State != StateError {
+		t.Fatal("missing error event")
+	}
+	<-second
+	if err := m.Stop(); err != nil || len(second) != 1 || m.Status().State != StateStopped {
+		t.Fatal("missing state-only event", err)
+	}
+}
+
+func TestAuthenticateClientPreRegisteredBeforeRunnerReturns(t *testing.T) {
+	var (
+		mgr        *Manager
+		seenSecret string
+		shouldFail bool
+	)
+	mgr = NewManager(ManagerConfig{
+		TempDir:          t.TempDir(),
+		SkipBinaryLookup: true,
+		Runner: func(_ string, args []string) (ManagedProcess, error) {
+			raw, err := os.ReadFile(args[1])
+			if err != nil {
+				t.Fatalf("read generated profile: %v", err)
+			}
+			var prof Profile
+			if err := json.Unmarshal(raw, &prof); err != nil {
+				t.Fatalf("unmarshal profile: %v", err)
+			}
+			seenSecret = prof.ProxyConfigs[0].Password
+			if !mgr.AuthenticateClient("app.exe", seenSecret) {
+				t.Fatal("expected pre-registered credentials to authenticate before Runner returns")
+			}
+			if mgr.AuthenticateClient("other.exe", seenSecret) || mgr.AuthenticateClient("app.exe", "wrong") {
+				t.Fatal("accepted unauthorized process or wrong secret during startup")
+			}
+			if shouldFail {
+				return nil, errors.New("boom")
+			}
+			return newMockManagedProcess(456, false), nil
+		},
+	})
+	defer mgr.Shutdown()
+
+	shouldFail = true
+	if err := mgr.Start([]string{"app.exe"}); err == nil {
+		t.Fatal("expected start failure")
+	}
+	if mgr.AuthenticateClient("app.exe", seenSecret) {
+		t.Fatal("pending credentials remained valid after runner failure")
+	}
+
+	shouldFail = false
+	if err := mgr.Start([]string{"app.exe"}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if !mgr.AuthenticateClient("app.exe", seenSecret) {
+		t.Fatal("expected credentials to remain valid after handoff to running instance")
 	}
 }

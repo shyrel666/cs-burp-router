@@ -32,6 +32,7 @@ const (
 	socksVersion5 = 0x05
 
 	authNone         = 0x00
+	authUserPass     = 0x02
 	authNoAcceptable = 0xFF
 
 	cmdConnect      = 0x01
@@ -79,11 +80,13 @@ type DecisionEvent struct {
 
 // ConnStartEvent 描述连接进入活跃转发（或被规则拒绝）时的初始元数据，用于连接追踪器记录。
 type ConnStartEvent struct {
-	Time       time.Time
-	ClientAddr string
-	TargetHost string
-	TargetPort uint16
-	TargetAddr string
+	Time        time.Time
+	ClientAddr  string
+	ProcessName string `json:"processName,omitempty"`
+	PID         uint32 `json:"pid,omitempty"`
+	TargetHost  string
+	TargetPort  uint16
+	TargetAddr  string
 	// Protocol 取值：HTTP / TLS/HTTPS / TCP/Unknown / FastPath / Loopback / Pinned
 	Protocol string
 	// Action 取值：Burp / Direct / Rejected
@@ -129,6 +132,10 @@ type Config struct {
 	BypassAll bool
 	// BypassAddrs 为额外强制排除（不经过 Burp 代理、直接直连）的本地监听地址列表，例如 Web 面板 127.0.0.1:18080。
 	BypassAddrs []string
+	// ResolveClient optionally identifies a local SOCKS client for the tracker.
+	ResolveClient func(clientAddr, serverAddr string) (uint32, string)
+	// AuthenticateClient enables RFC 1929 for trusted ProxyBridge identities.
+	AuthenticateClient func(name, password string) bool
 	// OnDecision 在每条连接得出路由决策时回调（必须并发安全）。
 	OnDecision func(DecisionEvent)
 	// Hooks 提供连接建立（Active）与结束（Closed / Error）生命周期事件钩子。
@@ -147,17 +154,19 @@ type RoutingConfig struct {
 // RoutingUpdate 指定一次配置提交中要更新的字段。
 type RoutingUpdate = policy.Update
 
-// Server 是串联协议窥探与双通道转发的本地无认证 SOCKS5 服务端。
+// Server 是串联协议窥探与双通道转发的本地 SOCKS5 服务端。
 type Server struct {
-	listenAddr       string
-	detector         *detector.Detector
-	forwarder        *forwarder.Forwarder
-	handshakeTimeout time.Duration
-	maxConns         int
-	bypassAddrs      []string
-	onDecision       func(DecisionEvent)
-	hooks            LifecycleHooks
-	logger           *log.Logger
+	listenAddr         string
+	detector           *detector.Detector
+	forwarder          *forwarder.Forwarder
+	handshakeTimeout   time.Duration
+	maxConns           int
+	bypassAddrs        []string
+	resolveClient      func(string, string) (uint32, string)
+	authenticateClient func(string, string) bool
+	onDecision         func(DecisionEvent)
+	hooks              LifecycleHooks
+	logger             *log.Logger
 
 	policy *policy.Store
 
@@ -207,19 +216,21 @@ func NewServer(cfg Config) *Server {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	srv := &Server{
-		listenAddr:       listenAddr,
-		detector:         det,
-		forwarder:        fwd,
-		handshakeTimeout: hsTimeout,
-		maxConns:         cfg.MaxConns,
-		bypassAddrs:      bypass,
-		onDecision:       cfg.OnDecision,
-		hooks:            cfg.Hooks,
-		logger:           cfg.Logger,
-		policy:           store,
-		ctx:              ctx,
-		cancel:           cancel,
-		conns:            make(map[net.Conn]struct{}),
+		listenAddr:         listenAddr,
+		detector:           det,
+		forwarder:          fwd,
+		handshakeTimeout:   hsTimeout,
+		maxConns:           cfg.MaxConns,
+		bypassAddrs:        bypass,
+		resolveClient:      cfg.ResolveClient,
+		authenticateClient: cfg.AuthenticateClient,
+		onDecision:         cfg.OnDecision,
+		hooks:              cfg.Hooks,
+		logger:             cfg.Logger,
+		policy:             store,
+		ctx:                ctx,
+		cancel:             cancel,
+		conns:              make(map[net.Conn]struct{}),
 	}
 	return srv
 }
@@ -382,7 +393,8 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		return
 	}
 
-	if err := negotiateAuth(clientConn); err != nil {
+	processName, err := s.negotiateAuth(clientConn)
+	if err != nil {
 		if !s.isClosed() {
 			s.logf("socks5 auth error from %s: %v", clientConn.RemoteAddr(), err)
 		}
@@ -408,6 +420,10 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		clientAddr = clientConn.RemoteAddr().String()
 	}
 	targetAddr := net.JoinHostPort(targetHost, strconv.Itoa(int(targetPort)))
+	var pid uint32
+	if processName == "" && s.resolveClient != nil && s.hooks.OnConnStart != nil && clientConn.LocalAddr() != nil {
+		pid, processName = s.resolveClient(clientAddr, clientConn.LocalAddr().String())
+	}
 	now := time.Now()
 
 	// 阻止连接回 SOCKS5 服务端自身监听端口，防止自连接死循环。
@@ -415,14 +431,16 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		_ = writeReply(clientConn, repNotAllowed)
 		rejectErr := fmt.Errorf("rejected self-loopback connection to socks5 %s", targetAddr)
 		connID := s.emitConnStart(ConnStartEvent{
-			Time:       now,
-			ClientAddr: clientAddr,
-			TargetHost: targetHost,
-			TargetPort: targetPort,
-			TargetAddr: targetAddr,
-			Protocol:   "Loopback",
-			Action:     ActionRejected,
-			Reason:     "self-loopback",
+			PID:         pid,
+			ProcessName: processName,
+			Time:        now,
+			ClientAddr:  clientAddr,
+			TargetHost:  targetHost,
+			TargetPort:  targetPort,
+			TargetAddr:  targetAddr,
+			Protocol:    "Loopback",
+			Action:      ActionRejected,
+			Reason:      "self-loopback",
 		})
 		s.emitConnEnd(connID, now, forwarder.RelayStats{}, rejectErr)
 		s.logf("rejected self-loopback connection from %s to socks5 %s", clientAddr, targetAddr)
@@ -479,14 +497,16 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		if err != nil {
 			if !s.isClosed() {
 				connID := s.emitConnStart(ConnStartEvent{
-					Time:       time.Now(),
-					ClientAddr: clientAddr,
-					TargetHost: targetHost,
-					TargetPort: targetPort,
-					TargetAddr: targetAddr,
-					Protocol:   string(detector.ProtoUnknown),
-					Action:     ActionDirect,
-					Reason:     "detect-error",
+					PID:         pid,
+					ProcessName: processName,
+					Time:        time.Now(),
+					ClientAddr:  clientAddr,
+					TargetHost:  targetHost,
+					TargetPort:  targetPort,
+					TargetAddr:  targetAddr,
+					Protocol:    string(detector.ProtoUnknown),
+					Action:      ActionDirect,
+					Reason:      "detect-error",
 				})
 				s.emitConnEnd(connID, now, forwarder.RelayStats{}, err)
 				s.logf("detect protocol for %s error: %v", targetAddr, err)
@@ -533,19 +553,21 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		WeakTLS:    weakTLS,
 	})
 	connID := s.emitConnStart(ConnStartEvent{
-		Time:       decisionTime,
-		ClientAddr: clientAddr,
-		TargetHost: targetHost,
-		TargetPort: targetPort,
-		TargetAddr: targetAddr,
-		Protocol:   trackProto,
-		Action:     action,
-		Reason:     reason,
-		Pinned:     pinned,
-		SNI:        sni,
-		HTTPHost:   httpHost,
-		TLSVersion: tlsVersion,
-		WeakTLS:    weakTLS,
+		PID:         pid,
+		ProcessName: processName,
+		Time:        decisionTime,
+		ClientAddr:  clientAddr,
+		TargetHost:  targetHost,
+		TargetPort:  targetPort,
+		TargetAddr:  targetAddr,
+		Protocol:    trackProto,
+		Action:      action,
+		Reason:      reason,
+		Pinned:      pinned,
+		SNI:         sni,
+		HTTPHost:    httpHost,
+		TLSVersion:  tlsVersion,
+		WeakTLS:     weakTLS,
 	})
 
 	var stats forwarder.RelayStats
@@ -686,43 +708,6 @@ func (s *Server) logf(format string, args ...any) {
 	if s.logger != nil {
 		s.logger.Printf(format, args...)
 	}
-}
-
-func negotiateAuth(conn net.Conn) error {
-	var hdr [2]byte
-	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		return fmt.Errorf("read greeting header: %w", err)
-	}
-	if hdr[0] != socksVersion5 {
-		return fmt.Errorf("unsupported socks version: 0x%02x", hdr[0])
-	}
-	nMethods := int(hdr[1])
-	if nMethods == 0 {
-		_, _ = conn.Write([]byte{socksVersion5, authNoAcceptable})
-		return errors.New("client offered zero auth methods")
-	}
-
-	methods := make([]byte, nMethods)
-	if _, err := io.ReadFull(conn, methods); err != nil {
-		return fmt.Errorf("read auth methods: %w", err)
-	}
-
-	hasNoAuth := false
-	for _, m := range methods {
-		if m == authNone {
-			hasNoAuth = true
-			break
-		}
-	}
-	if !hasNoAuth {
-		_, _ = conn.Write([]byte{socksVersion5, authNoAcceptable})
-		return errors.New("no acceptable auth method (only NO AUTH 0x00 supported)")
-	}
-
-	if _, err := conn.Write([]byte{socksVersion5, authNone}); err != nil {
-		return fmt.Errorf("write auth selection: %w", err)
-	}
-	return nil
 }
 
 var errUDPAssociateUnsupported = errors.New("socks5 UDP ASSOCIATE (0x03) is not supported")

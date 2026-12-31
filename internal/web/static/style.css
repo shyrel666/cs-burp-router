@@ -1072,6 +1072,22 @@ select {
   color: var(--text-muted);
 }
 
+.process-badge {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 3px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--signal-burp-soft);
+  color: var(--text-primary);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .col-target {
   width: 232px;
   font-family: var(--font-mono);

@@ -70,24 +70,28 @@ func Run(ctx context.Context, opts Options) error {
 	})
 
 	socksSrv := socks5.NewServer(socks5.Config{
-		ListenAddr:  actualSocksAddr,
-		Policy:      store,
-		BypassAddrs: []string{actualWebAddr},
-		Logger:      logger,
+		ListenAddr:         actualSocksAddr,
+		Policy:             store,
+		BypassAddrs:        []string{actualWebAddr},
+		ResolveClient:      bridgeMgr.ResolveClient,
+		AuthenticateClient: bridgeMgr.AuthenticateClient,
+		Logger:             logger,
 		Hooks: socks5.LifecycleHooks{
 			OnConnStart: func(ev socks5.ConnStartEvent) uint64 {
 				return connTracker.Start(tracker.StartEntry{
-					Timestamp:  ev.Time,
-					ClientAddr: ev.ClientAddr,
-					Target:     ev.TargetAddr,
-					Protocol:   ev.Protocol,
-					Action:     string(ev.Action),
-					Reason:     ev.Reason,
-					HTTPHost:   ev.HTTPHost,
-					Pinned:     ev.Pinned,
-					SNI:        ev.SNI,
-					TLSVersion: ev.TLSVersion,
-					WeakTLS:    ev.WeakTLS,
+					Timestamp:   ev.Time,
+					ClientAddr:  ev.ClientAddr,
+					ProcessName: ev.ProcessName,
+					PID:         ev.PID,
+					Target:      ev.TargetAddr,
+					Protocol:    ev.Protocol,
+					Action:      string(ev.Action),
+					Reason:      ev.Reason,
+					HTTPHost:    ev.HTTPHost,
+					Pinned:      ev.Pinned,
+					SNI:         ev.SNI,
+					TLSVersion:  ev.TLSVersion,
+					WeakTLS:     ev.WeakTLS,
 				})
 			},
 			OnConnMetaUpdate: func(id uint64, meta detector.Result) {

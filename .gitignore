@@ -19,8 +19,9 @@ coverage.*
 go.work
 go.work.sum
 
-# Internal design spec
+# Internal design and task documents
 /SPEC.md
+/docs/*.md
 
 # IDE & editor files
 .idea/
