@@ -12,6 +12,7 @@ import (
 
 	"cs-burp-router/internal/detector"
 	"cs-burp-router/internal/forwarder"
+	"cs-burp-router/internal/tracker"
 )
 
 func TestOverrideNormalizationAndMatching(t *testing.T) {
@@ -328,4 +329,152 @@ func TestServerOverridesConcurrencyRace(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestPinnedBurpRefused(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	srv := startTestSOCKS5Server(t, Config{Forwarder: forwarder.New(forwarder.Config{BurpAddr: addr})})
+	srv.SetOverride("example.test", ActionBurp)
+	c, rep := socks5ConnectClient(t, srv.Addr(), atypDomain, "example.test", 443)
+	defer c.Close()
+	if rep != repConnectionRefused {
+		t.Fatalf("reply = %#x", rep)
+	}
+}
+
+// Minimal TLS 1.0 ClientHello with a single server_name extension.
+func weakHello(name string) []byte {
+	n := byte(len(name))
+	body := append([]byte{3, 1}, make([]byte, 32)...)
+	body = append(body, 0, 0, 2, 0, 47, 1, 0, 0, n+9, 0, 0, 0, n+5, 0, n+3, 0, 0, n)
+	body = append(body, name...)
+	return append([]byte{22, 3, 1, 0, byte(len(body) + 4), 1, 0, 0, byte(len(body))}, body...)
+}
+
+func TestPinnedBurpMeta(t *testing.T) {
+	m := startMockBurp(t, []byte("ok"))
+	tr := tracker.New(4)
+	updated := make(chan struct{}, 2)
+	srv := startTestSOCKS5Server(t, Config{
+		Forwarder: forwarder.New(forwarder.Config{BurpAddr: m.Addr()}),
+		Hooks: LifecycleHooks{
+			OnConnStart: func(e ConnStartEvent) uint64 {
+				return tr.Start(tracker.StartEntry{Pinned: e.Pinned, Reason: e.Reason, Protocol: e.Protocol})
+			},
+			OnConnMetaUpdate: func(id uint64, r detector.Result) {
+				tr.UpdateMeta(id, tracker.MetaPatch{Protocol: string(r.Protocol), SNI: r.SNI, TLSVersion: r.TLSVersion, WeakTLS: r.WeakTLS, HTTPHost: r.HTTPHost})
+				updated <- struct{}{}
+			},
+		}})
+	srv.SetOverride("10.88.0.245", ActionBurp)
+	for i, payload := range [][]byte{weakHello("a.corp.local"), []byte("GET / HTTP/1.1\r\nHost: A.corp.local.\r\n\r\n")} {
+		c, rep := socks5ConnectClient(t, srv.Addr(), atypIPv4, "10.88.0.245", 443)
+		defer c.Close()
+		if rep != repSuccess {
+			t.Fatal(rep)
+		}
+		c.SetDeadline(time.Now().Add(time.Second))
+		c.Write(payload)
+		select {
+		case <-updated:
+		case <-time.After(150 * time.Millisecond):
+			t.Fatal("passive inspection waited for more bytes")
+		}
+		rec := tr.List()[0]
+		if !rec.Pinned || rec.Reason != "override-burp" || i == 0 && (rec.Protocol != "TLS/HTTPS" || rec.SNI != "a.corp.local" || !rec.WeakTLS || rec.TLSVersion != "TLS 1.0") || i == 1 && (rec.HTTPHost != "a.corp.local" || rec.Protocol != "HTTP") {
+			t.Fatalf("%+v", rec)
+		}
+		c.(*net.TCPConn).CloseWrite()
+		if data, err := io.ReadAll(c); err != nil || string(data) != "ok" {
+			t.Fatalf("%s: %v", data, err)
+		}
+		_, payloads := m.snapshot()
+		if !bytes.Equal(payloads[i], payload) {
+			t.Fatal("payload mismatch")
+		}
+	}
+}
+
+func TestDurationIncludesPeek(t *testing.T) {
+	stats := make(chan ConnEndStats, 1)
+	srv := startTestSOCKS5Server(t, Config{
+		Forwarder: forwarder.New(forwarder.Config{DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, io.EOF }}),
+		Hooks:     LifecycleHooks{OnConnEndStats: func(_ uint64, st ConnEndStats) { stats <- st }},
+	})
+	c, _ := socks5ConnectClient(t, srv.Addr(), atypDomain, "service.test", 443)
+	defer c.Close()
+	select {
+	case st := <-stats:
+		if st.Duration < 190*time.Millisecond {
+			t.Fatalf("duration=%v", st.Duration)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing duration")
+	}
+}
+
+func TestLogicalHostOverrides(t *testing.T) {
+	burp := startMockBurp(t, []byte("burp"))
+	const ip = "10.88.0.245"
+	const a = "a.corp.local"
+	const b = "b.corp.local"
+	fwd := forwarder.New(forwarder.Config{BurpAddr: burp.Addr(), DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == ip+":443" {
+			c, server := net.Pipe()
+			go func() {
+				defer server.Close()
+				buf := make([]byte, 4096)
+				server.Read(buf)
+				server.Write([]byte("direct"))
+			}()
+			return c, nil
+		}
+		return new(net.Dialer).DialContext(ctx, network, addr)
+	}})
+	events := make(chan DecisionEvent, 1)
+	srv := startTestSOCKS5Server(t, Config{Forwarder: fwd, OnDecision: func(ev DecisionEvent) { events <- ev }})
+	srv.SetOverride(a, ActionDirect)
+	httpReq := func(host string) []byte { return []byte("GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n") }
+	for _, tc := range []struct {
+		data        []byte
+		reason, via string
+		pinned      bool
+	}{
+		{weakHello(a), "override-sni-direct", "direct", true},
+		{weakHello(b), "peek-tls", "burp", false},
+		{httpReq("A.corp.local.:80"), "override-host-direct", "direct", true},
+		{httpReq(b), "peek-http", "burp", false},
+		{httpReq("a.corp.local:bad"), "peek-http", "burp", false},
+		{weakHello(a), "override-sni-burp", "burp", true},
+		{httpReq(a), "override-host-burp", "burp", true},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			if tc.via == "burp" && tc.pinned {
+				srv.SetOverride(a+":443", ActionBurp)
+			}
+			c, rep := socks5ConnectClient(t, srv.Addr(), atypIPv4, ip, 443)
+			defer c.Close()
+			if rep != repSuccess {
+				t.Fatal(rep)
+			}
+			c.SetDeadline(time.Now().Add(2 * time.Second))
+			c.Write(tc.data)
+			if tc.via == "burp" {
+				c.(*net.TCPConn).CloseWrite()
+			}
+			got := make([]byte, len(tc.via))
+			if _, err := io.ReadFull(c, got); err != nil || string(got) != tc.via {
+				t.Fatalf("response=%s err=%v", got, err)
+			}
+			ev := <-events
+			if ev.Reason != tc.reason || ev.Pinned != tc.pinned {
+				t.Fatalf("%+v", ev)
+			}
+		})
+	}
 }

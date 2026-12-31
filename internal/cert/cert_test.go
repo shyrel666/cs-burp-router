@@ -8,6 +8,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
@@ -73,11 +74,11 @@ func sha1Hex(raw []byte) string {
 	return strings.ToUpper(hex.EncodeToString(s[:]))
 }
 
-func (m *memCertStore) Inspect(fingerprintSHA1 string) (bool, []string, int, error) {
+func (m *memCertStore) Inspect(fingerprintSHA256 string) (bool, []string, int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	want := strings.ToUpper(strings.TrimSpace(fingerprintSHA1))
+	want := strings.ToUpper(strings.TrimSpace(fingerprintSHA256))
 	var scopes []string
 	legacy := make(map[string]struct{})
 
@@ -103,25 +104,25 @@ func (m *memCertStore) Inspect(fingerprintSHA1 string) (bool, []string, int, err
 	return len(scopes) > 0, scopes, len(legacy), nil
 }
 
-func (m *memCertStore) InstallRootCA(rawDER []byte, preferMachine bool) (string, error) {
+func (m *memCertStore) InstallRootCA(rawDER []byte, preferMachine bool) (string, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	fp := sha1Hex(rawDER)
+	fp := fmt.Sprintf("%X", sha256.Sum256(rawDER))
 	cp := append([]byte(nil), rawDER...)
 	if preferMachine {
 		m.machine[fp] = cp
-		return "LocalMachine", nil
+		return "LocalMachine", "", nil
 	}
 	m.user[fp] = cp
-	return "CurrentUser", nil
+	return "CurrentUser", "", nil
 }
 
-func (m *memCertStore) RemoveBurpCAs(fingerprintSHA1 string, isAdmin bool) (int, string, error) {
+func (m *memCertStore) RemoveBurpCAs(fingerprintSHA256 string, isAdmin bool) (int, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	want := strings.ToUpper(strings.TrimSpace(fingerprintSHA1))
+	want := strings.ToUpper(strings.TrimSpace(fingerprintSHA256))
 	removed := 0
 	var warn string
 
@@ -222,7 +223,7 @@ func TestManagerFetchInstallStatusAndUninstall(t *testing.T) {
 
 	store := newMemCertStore()
 	// 预置一张旧的不同指纹 PortSwigger 证书，模拟甲方机器存在其他测试人员遗留旧证书的场景
-	_, _ = store.InstallRootCA(oldCADER, false)
+	_, _, _ = store.InstallRootCA(oldCADER, false)
 
 	isAdmin := true
 	mgr := NewManager(ManagerConfig{
@@ -331,7 +332,7 @@ func TestInstallVerifiedReportsUnconfirmedTrust(t *testing.T) {
 	if res.StoreError != "logical root unavailable" || res.FingerprintSHA256 != ca.FingerprintSHA256 {
 		t.Fatalf("unexpected trust verification details: %+v", res)
 	}
-	if found, _, _, _ := store.Inspect(ca.FingerprintSHA1); !found {
+	if found, _, _, _ := store.Inspect(ca.FingerprintSHA256); !found {
 		t.Fatal("expected certificate to have been written before the logical store check failed")
 	}
 }
@@ -343,8 +344,8 @@ func TestUninstallPreservesPartialCleanupResult(t *testing.T) {
 	}))
 	defer burp.Close()
 	store := newMemCertStore()
-	_, _ = store.InstallRootCA(der, true)
-	_, _ = store.InstallRootCA(der, false)
+	_, _, _ = store.InstallRootCA(der, true)
+	_, _, _ = store.InstallRootCA(der, false)
 	mgr := NewManager(ManagerConfig{Store: store})
 	res, err := mgr.Uninstall(context.Background(), burp.Listener.Addr().String())
 	if !errors.Is(err, ErrCleanupIncomplete) || res.RemovedCount != 1 || res.Warning == "" || !res.Installed {
@@ -357,11 +358,45 @@ func TestWindowsSystemStoreReadOnlyInspect(t *testing.T) {
 		t.Skip("Windows-specific crypt32 store inspection test")
 	}
 	st := NewSystemStore()
-	installed, scopes, _, err := st.Inspect("0000000000000000000000000000000000000000")
+	installed, scopes, _, err := st.Inspect(strings.Repeat("0", 64))
 	if err != nil {
 		t.Fatalf("SystemStore.Inspect error: %v", err)
 	}
 	if installed || len(scopes) != 0 {
 		t.Fatalf("unexpected match for dummy zero fingerprint: installed=%v scopes=%v", installed, scopes)
+	}
+}
+
+type fallbackStore struct{ *memCertStore }
+
+func (s fallbackStore) InstallRootCA(der []byte, _ bool) (string, string, error) {
+	scope, _, err := s.memCertStore.InstallRootCA(der, false)
+	return scope, "LocalMachine access denied", err
+}
+
+func TestIndependentTimeoutAndInstallWarning(t *testing.T) {
+	der := generateTestCertDER(t, "test CA", true)
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		if r.RequestURI == "/cert" {
+			<-r.Context().Done()
+			return
+		}
+		if r.RequestURI != "http://burp/cert" {
+			t.Errorf("unexpected URI %s", r.RequestURI)
+			return
+		}
+		w.Write(der)
+	}))
+	defer srv.Close()
+	st := fallbackStore{newMemCertStore()}
+	mgr := NewManager(ManagerConfig{Store: st, FetchTimeout: 400 * time.Millisecond, AdminChecker: func() bool { return true }})
+	got, err := mgr.Install(context.Background(), srv.Listener.Addr().String())
+	if err != nil || attempts.Load() != 2 || !got.Installed || got.ActionScope != "CurrentUser" || !strings.Contains(got.Warning, "denied") {
+		t.Fatalf("%+v err=%v attempts=%d", got, err, attempts.Load())
+	}
+	if match, _, _, _ := st.Inspect(got.Fingerprint); match {
+		t.Fatal("matched SHA1")
 	}
 }

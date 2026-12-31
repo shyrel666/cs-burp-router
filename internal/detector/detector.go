@@ -8,8 +8,9 @@ import (
 	"net"
 	"os"
 	"slices"
-	"sync"
 	"time"
+
+	"cs-burp-router/internal/policy"
 )
 
 // Protocol 表示连接识别出的应用层协议类型。
@@ -28,26 +29,12 @@ const (
 	PeekSize = 8
 )
 
-var defaultDirectPorts = []uint16{
-	1433,  // MSSQL
-	3306,  // MySQL
-	1521,  // Oracle
-	5432,  // PostgreSQL
-	6379,  // Redis
-	27017, // MongoDB
-	21,    // FTP
-	22,    // SSH
-	25,    // SMTP
-}
-
 // ErrClientClosedBeforeData 表示客户端未发送任何应用数据就已关闭写端。
 var ErrClientClosedBeforeData = errors.New("client closed before sending data")
 
 // DefaultDirectPorts 返回默认跳过 Peek 直连放行的端口白名单副本。
 func DefaultDirectPorts() []uint16 {
-	out := make([]uint16, len(defaultDirectPorts))
-	copy(out, defaultDirectPorts)
-	return out
+	return policy.DefaultDirectPorts()
 }
 
 // Config 定义协议探测器的配置项。
@@ -79,18 +66,13 @@ type Result struct {
 
 // Detector 负责对入站连接执行端口快车道判断与短超时首包协议窥探。
 type Detector struct {
-	mu             sync.RWMutex
-	directPorts    map[uint16]struct{}
+	policy         *policy.Store
 	peekTimeout    time.Duration
 	tlsReadTimeout time.Duration
 }
 
 // New 根据给定配置创建并发安全的 Detector。
 func New(cfg Config) *Detector {
-	ports := cfg.DirectPorts
-	if ports == nil {
-		ports = defaultDirectPorts
-	}
 	timeout := cfg.PeekTimeout
 	if timeout <= 0 {
 		timeout = DefaultPeekTimeout
@@ -104,7 +86,10 @@ func New(cfg Config) *Detector {
 		peekTimeout:    timeout,
 		tlsReadTimeout: tlsTimeout,
 	}
-	d.SetDirectPorts(ports)
+	d.policy = policy.New()
+	if cfg.DirectPorts != nil {
+		d.SetDirectPorts(cfg.DirectPorts)
+	}
 	return d
 }
 
@@ -115,46 +100,24 @@ func NewDefault() *Detector {
 
 // IsDirectPort 判断目标端口是否命中直连白名单。
 func (d *Detector) IsDirectPort(port uint16) bool {
-	d.mu.RLock()
-	_, ok := d.directPorts[port]
-	d.mu.RUnlock()
+	_, ok := d.policy.Snapshot().DirectPorts[port]
 	return ok
 }
 
-// SetDirectPorts 动态更新直连端口白名单（并发安全）。
+// UsePolicy binds the shared store during server construction, before serving.
+func (d *Detector) UsePolicy(store *policy.Store) { d.policy = store }
 func (d *Detector) SetDirectPorts(ports []uint16) {
-	m := make(map[uint16]struct{}, len(ports))
-	for _, p := range ports {
-		m[p] = struct{}{}
-	}
-	d.mu.Lock()
-	d.directPorts = m
-	d.mu.Unlock()
+	_, _ = d.policy.Update(policy.Update{DirectPorts: &ports})
 }
-
-// DirectPorts 返回当前生效的直连白名单端口列表（升序排列）。
-func (d *Detector) DirectPorts() []uint16 {
-	d.mu.RLock()
-	out := make([]uint16, 0, len(d.directPorts))
-	for p := range d.directPorts {
-		out = append(out, p)
-	}
-	d.mu.RUnlock()
-	slices.Sort(out)
-	return out
-}
+func (d *Detector) DirectPorts() []uint16 { return slices.Clone(d.policy.Snapshot().SortedPorts) }
 
 // PeekTimeout 返回当前配置的窥探读取超时。
 func (d *Detector) PeekTimeout() time.Duration {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
 	return d.peekTimeout
 }
 
 // TLSReadTimeout 返回读取完整 TLS ClientHello 记录的额外读取超时。
 func (d *Detector) TLSReadTimeout() time.Duration {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
 	return d.tlsReadTimeout
 }
 
@@ -205,6 +168,18 @@ func (d *Detector) Peek(conn net.Conn) (Result, error) {
 		break
 	}
 
+	res.inspect()
+	return res, nil
+}
+
+// InspectChunk classifies only the bytes already received by the relay.
+func InspectChunk(buf []byte) Result {
+	res := Result{Protocol: Classify(buf), Buffered: buf}
+	res.inspect()
+	return res
+}
+
+func (res *Result) inspect() {
 	switch res.Protocol {
 	case ProtoHTTP:
 		res.HTTPHost = ParseHTTPHost(res.Buffered)
@@ -214,8 +189,6 @@ func (d *Detector) Peek(conn net.Conn) (Result, error) {
 		res.TLSVersion = info.TLSVersion
 		res.WeakTLS = info.WeakTLS
 	}
-
-	return res, nil
 }
 
 // 记录头和正文共享一次额外超时。截断或超时时仍转发所有已读数据。

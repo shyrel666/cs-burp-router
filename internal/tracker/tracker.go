@@ -68,11 +68,11 @@ type StartEntry struct {
 	SNI        string
 	TLSVersion string
 	WeakTLS    bool
-	Reason     string `json:"reason,omitempty"`
-	HTTPHost   string `json:"httpHost,omitempty"`
-	DurationMs int64  `json:"durationMs,omitempty"`
-	BytesUp    int64  `json:"bytesUp,omitempty"`
-	BytesDown  int64  `json:"bytesDown,omitempty"`
+	Reason     string
+	HTTPHost   string
+	DurationMs int64
+	BytesUp    int64
+	BytesDown  int64
 }
 
 // FinishStats 表示连接结束时的耗时及双向流量。

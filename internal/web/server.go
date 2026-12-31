@@ -14,8 +14,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +22,8 @@ import (
 	"cs-burp-router/internal/cert"
 	"cs-burp-router/internal/detector"
 	"cs-burp-router/internal/forwarder"
+	"cs-burp-router/internal/netutil"
+	"cs-burp-router/internal/policy"
 	"cs-burp-router/internal/socks5"
 	"cs-burp-router/internal/tracker"
 )
@@ -45,6 +45,7 @@ type ProcessDetailListFunc func(ctx context.Context) ([]bridge.ProcessInfo, erro
 
 // Config 定义内嵌 Web 看板服务配置。
 type Config struct {
+	Policy              *policy.Store
 	ListenAddr          string
 	Tracker             *tracker.Tracker
 	Detector            *detector.Detector
@@ -69,11 +70,12 @@ type ConnectionsResponse struct {
 
 // ConfigResponse 是 GET/POST /api/config 返回的完整运行时配置快照。
 type ConfigResponse struct {
-	SocksListenAddr string   `json:"socksListenAddr"`
-	WebListenAddr   string   `json:"webListenAddr"`
-	BurpAddr        string   `json:"burpAddr"`
-	DirectPorts     []uint16 `json:"directPorts"`
-	BypassAll       bool     `json:"bypassAll"`
+	Bridge          policy.BridgeConfig `json:"bridge"`
+	SocksListenAddr string              `json:"socksListenAddr"`
+	WebListenAddr   string              `json:"webListenAddr"`
+	BurpAddr        string              `json:"burpAddr"`
+	DirectPorts     []uint16            `json:"directPorts"`
+	BypassAll       bool                `json:"bypassAll"`
 }
 
 // ConfigUpdateRequest 是 POST /api/config 接收的热更新参数（支持部分字段或全量更新）。
@@ -125,8 +127,7 @@ type certActionErrorResponse struct {
 type Server struct {
 	listenAddr           string
 	tracker              *tracker.Tracker
-	detector             *detector.Detector
-	forwarder            *forwarder.Forwarder
+	policy               *policy.Store
 	socksServer          *socks5.Server
 	bridge               *bridge.Manager
 	cert                 *cert.Manager
@@ -135,10 +136,8 @@ type Server struct {
 	logger               *log.Logger
 	streamCoalesceWindow time.Duration
 
-	configMu            sync.RWMutex
-	standaloneBypassAll bool
-	standaloneOverrides *socks5.OverrideStore
-	sessionToken        string
+	sessionToken string
+	health       healthCache
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -162,24 +161,30 @@ func NewServer(cfg Config) *Server {
 	if tr == nil {
 		tr = tracker.New(tracker.DefaultCapacity)
 	}
-	det := cfg.Detector
-	if det == nil && cfg.SocksServer != nil {
-		det = cfg.SocksServer.Detector()
-	}
-	if det == nil {
-		det = detector.NewDefault()
-	}
-	fwd := cfg.Forwarder
-	if fwd == nil && cfg.SocksServer != nil {
-		fwd = cfg.SocksServer.Forwarder()
-	}
-	if fwd == nil {
-		fwd = forwarder.NewDefault()
-	}
-
+	store := cfg.Policy
 	socksAddr := socks5.DefaultListenAddr
 	if cfg.SocksServer != nil {
+		store = cfg.SocksServer.Policy()
 		socksAddr = cfg.SocksServer.Addr()
+	}
+	if store == nil {
+		store = policy.New()
+		var u policy.Update
+		if cfg.Detector != nil {
+			u.DirectPorts = new(cfg.Detector.DirectPorts())
+		}
+		if cfg.Forwarder != nil {
+			u.BurpAddr = new(cfg.Forwarder.BurpAddr())
+		}
+		_, _ = store.Update(u)
+	}
+	if cfg.SocksServer == nil {
+		if cfg.Detector != nil {
+			cfg.Detector.UsePolicy(store)
+		}
+		if cfg.Forwarder != nil {
+			cfg.Forwarder.UsePolicy(store)
+		}
 	}
 	br := cfg.Bridge
 	if br == nil {
@@ -207,8 +212,7 @@ func NewServer(cfg Config) *Server {
 	s := &Server{
 		listenAddr:           listenAddr,
 		tracker:              tr,
-		detector:             det,
-		forwarder:            fwd,
+		policy:               store,
 		socksServer:          cfg.SocksServer,
 		bridge:               br,
 		cert:                 certMgr,
@@ -216,7 +220,6 @@ func NewServer(cfg Config) *Server {
 		processDetailLister:  detailLister,
 		logger:               cfg.Logger,
 		streamCoalesceWindow: cfg.StreamCoalesceWindow,
-		standaloneOverrides:  socks5.NewOverrideStore(),
 		sessionToken:         rand.Text(),
 		ctx:                  ctx,
 		cancel:               cancel,
@@ -232,6 +235,7 @@ func NewServer(cfg Config) *Server {
 	mux.HandleFunc("/api/connections", s.handleConnections)
 	mux.HandleFunc("/api/connections/stream", s.handleConnectionsStream)
 	mux.HandleFunc("/api/connections/clear", s.handleConnectionsClear)
+	mux.HandleFunc("/api/health", s.handleHealth)
 	mux.HandleFunc("/api/config", s.handleConfig)
 	mux.HandleFunc("/api/overrides", s.handleOverrides)
 	mux.HandleFunc("/api/bridge/status", s.handleBridgeStatus)
@@ -341,7 +345,7 @@ func (s *Server) Addr() string {
 
 // ListenAndServe 在配置的 ListenAddr 上启动 HTTP 服务。
 func (s *Server) ListenAndServe() error {
-	ln, err := net.Listen("tcp", s.listenAddr)
+	ln, err := netutil.ListenLoopback(s.listenAddr)
 	if err != nil {
 		return fmt.Errorf("web listen %s: %w", s.listenAddr, err)
 	}
@@ -506,9 +510,9 @@ func (s *Server) handleConnectionsClear(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		s.configMu.RLock()
-		cfg := s.snapshotConfig()
-		s.configMu.RUnlock()
+
+		cfg := s.configResponse(s.policy.Snapshot())
+
 		writeJSON(w, http.StatusOK, cfg)
 
 	case http.MethodPost:
@@ -523,85 +527,41 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		var (
-			hasBurp     bool
-			cleanBurp   string
-			hasPorts    bool
-			cleanPorts  []uint16
-			hasBypass   bool
-			cleanBypass bool
-		)
-
+		update := policy.Update{BypassAll: req.BypassAll}
 		if req.BurpAddr != nil {
-			addr, err := validateHostPort(*req.BurpAddr)
+			addr, err := netutil.ValidateHostPort(*req.BurpAddr)
 			if err != nil {
 				writeErrorJSON(w, http.StatusBadRequest, "invalid burpAddr: "+err.Error())
 				return
 			}
 			socksAddr := s.socksListenAddr()
-			if socksAddr != "" && sameLocalEndpoint(addr, socksAddr) {
+			if socksAddr != "" && netutil.SameLocalEndpoint(addr, socksAddr) {
 				writeErrorJSON(w, http.StatusBadRequest, "burpAddr cannot be identical to SOCKS5 listen address")
 				return
 			}
-			if sameLocalEndpoint(addr, s.Addr()) {
+			if netutil.SameLocalEndpoint(addr, s.Addr()) {
 				writeErrorJSON(w, http.StatusBadRequest, "burpAddr cannot be identical to Web UI listen address")
 				return
 			}
-			hasBurp = true
-			cleanBurp = addr
+			update.BurpAddr = &addr
 		}
-
 		if req.DirectPorts != nil {
-			seen := make(map[uint16]struct{}, len(*req.DirectPorts))
-			cleanPorts = make([]uint16, 0, len(*req.DirectPorts))
-			for _, p := range *req.DirectPorts {
+			ports := make([]uint16, len(*req.DirectPorts))
+			for i, p := range *req.DirectPorts {
 				if p < 1 || p > 65535 {
 					writeErrorJSON(w, http.StatusBadRequest, fmt.Sprintf("invalid port %d: must be between 1 and 65535", p))
 					return
 				}
-				up := uint16(p)
-				if _, exists := seen[up]; !exists {
-					seen[up] = struct{}{}
-					cleanPorts = append(cleanPorts, up)
-				}
+				ports[i] = uint16(p)
 			}
-			slices.Sort(cleanPorts)
-			hasPorts = true
+			update.DirectPorts = &ports
 		}
-
-		if req.BypassAll != nil {
-			hasBypass = true
-			cleanBypass = *req.BypassAll
+		n, err := s.policy.Update(update)
+		if err != nil {
+			s.policyError(w, err)
+			return
 		}
-
-		s.configMu.Lock()
-		var cfg ConfigResponse
-		if s.socksServer != nil {
-			var update socks5.RoutingUpdate
-			if hasBurp {
-				update.BurpAddr = &cleanBurp
-			}
-			if hasPorts {
-				update.DirectPorts = &cleanPorts
-			}
-			if hasBypass {
-				update.BypassAll = &cleanBypass
-			}
-			updated := s.socksServer.UpdateRoutingConfig(update)
-			cfg = s.configResponse(updated.BurpAddr, updated.DirectPorts, updated.BypassAll)
-		} else {
-			if hasBurp {
-				s.forwarder.SetBurpAddr(cleanBurp)
-			}
-			if hasPorts {
-				s.detector.SetDirectPorts(cleanPorts)
-			}
-			if hasBypass {
-				s.standaloneBypassAll = cleanBypass
-			}
-			cfg = s.snapshotConfig()
-		}
-		s.configMu.Unlock()
+		cfg := s.configResponse(n)
 		if s.logger != nil {
 			s.logger.Printf(
 				"CONFIG UPDATED | burp=%s | direct_ports=%v | bypass_all=%v",
@@ -618,24 +578,22 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) listOverrides() []socks5.OverrideRule {
-	var list []socks5.OverrideRule
-	if s.socksServer != nil {
-		list = s.socksServer.Overrides()
-	} else {
-		list = s.standaloneOverrides.List()
+func (s *Server) policyError(w http.ResponseWriter, err error) {
+	if errors.Is(err, policy.ErrPersist) {
+		if s.logger != nil {
+			s.logger.Printf("CONFIG ERROR | %v", err)
+		}
+		writeErrorJSON(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	if list == nil {
-		return []socks5.OverrideRule{}
-	}
-	return list
+	writeErrorJSON(w, http.StatusBadRequest, err.Error())
 }
 
 func (s *Server) handleOverrides(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, OverridesResponse{
-			Overrides: s.listOverrides(),
+			Overrides: s.policy.Snapshot().SortedRules,
 		})
 
 	case http.MethodPost:
@@ -650,14 +608,9 @@ func (s *Server) handleOverrides(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		var rule socks5.OverrideRule
-		if s.socksServer != nil {
-			rule, err = s.socksServer.SetOverride(req.Target, req.Action)
-		} else {
-			rule, err = s.standaloneOverrides.Set(req.Target, req.Action)
-		}
+		rule, err := s.policy.SetOverride(req.Target, req.Action)
 		if err != nil {
-			writeErrorJSON(w, http.StatusBadRequest, err.Error())
+			s.policyError(w, err)
 			return
 		}
 		if s.logger != nil {
@@ -665,7 +618,7 @@ func (s *Server) handleOverrides(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, OverridesResponse{
 			Rule:      &rule,
-			Overrides: s.listOverrides(),
+			Overrides: s.policy.Snapshot().SortedRules,
 		})
 
 	case http.MethodDelete:
@@ -682,29 +635,23 @@ func (s *Server) handleOverrides(w http.ResponseWriter, r *http.Request) {
 			allFlag == "1" || strings.EqualFold(allFlag, "true")
 
 		if shouldClear {
-			if s.socksServer != nil {
-				s.socksServer.ClearOverrides()
-			} else {
-				s.standaloneOverrides.Clear()
+			if err := s.policy.ClearOverrides(); err != nil {
+				s.policyError(w, err)
+				return
 			}
 			if s.logger != nil {
 				s.logger.Printf("OVERRIDES CLEARED")
 			}
 			writeJSON(w, http.StatusOK, OverridesResponse{
 				Cleared:   true,
-				Overrides: s.listOverrides(),
+				Overrides: s.policy.Snapshot().SortedRules,
 			})
 			return
 		}
 
-		var existed bool
-		if s.socksServer != nil {
-			existed, err = s.socksServer.DeleteOverride(target)
-		} else {
-			existed, err = s.standaloneOverrides.Delete(target)
-		}
+		existed, err := s.policy.DeleteOverride(target)
 		if err != nil {
-			writeErrorJSON(w, http.StatusBadRequest, err.Error())
+			s.policyError(w, err)
 			return
 		}
 		if s.logger != nil {
@@ -712,7 +659,7 @@ func (s *Server) handleOverrides(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, OverridesResponse{
 			Deleted:   &existed,
-			Overrides: s.listOverrides(),
+			Overrides: s.policy.Snapshot().SortedRules,
 		})
 
 	default:
@@ -824,7 +771,15 @@ func (s *Server) handleBridgeStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, s.bridge.Status())
+	st := s.bridge.Status()
+	if err := s.policy.SetBridge(policy.BridgeConfig{Processes: st.Processes, TargetDomains: st.TargetDomains}); err != nil {
+		if s.logger != nil {
+			s.logger.Printf("CONFIG ERROR | %v", err)
+		}
+		writeErrorJSON(w, http.StatusInternalServerError, "进程接管已启动，但配置保存失败。"+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleBridgeStop(w http.ResponseWriter, r *http.Request) {
@@ -863,9 +818,9 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return
 	}
-	s.configMu.RLock()
+
 	burpAddr := s.burpAddr()
-	s.configMu.RUnlock()
+
 	if req.BurpAddr != burpAddr {
 		writeErrorJSON(w, http.StatusConflict, "Burp 地址已变更，请重新核对证书")
 		return
@@ -873,6 +828,9 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 	// The confirmed address and fingerprint are fixed for this operation, even
 	// if an operator updates the routing configuration during the fetch.
 	res, err := s.cert.InstallVerified(r.Context(), burpAddr, req.FingerprintSHA256)
+	if res.Warning != "" && s.logger != nil {
+		s.logger.Printf("BURP CA WARNING | %s", res.Warning)
+	}
 	if err != nil {
 		status := http.StatusBadGateway
 		switch {
@@ -892,10 +850,10 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.logger != nil {
 		s.logger.Printf(
-			"BURP CA INSTALLED | burp=%s | subject=%q | sha1=%s | scope=%s",
+			"BURP CA INSTALLED | burp=%s | subject=%q | sha256=%s | scope=%s",
 			burpAddr,
 			res.CommonName,
-			res.Fingerprint,
+			res.FingerprintSHA256,
 			res.ActionScope,
 		)
 	}
@@ -950,24 +908,14 @@ func (s *Server) handleCertDownload(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(ca.RawDER)
 }
 
-func (s *Server) snapshotConfig() ConfigResponse {
-	if s.socksServer != nil {
-		cfg := s.socksServer.RoutingConfig()
-		return s.configResponse(cfg.BurpAddr, cfg.DirectPorts, cfg.BypassAll)
-	}
-	return s.configResponse(s.forwarder.BurpAddr(), s.detector.DirectPorts(), s.standaloneBypassAll)
-}
-
-func (s *Server) configResponse(burpAddr string, ports []uint16, bypassAll bool) ConfigResponse {
-	if ports == nil {
-		ports = []uint16{}
-	}
+func (s *Server) configResponse(n *policy.Snapshot) ConfigResponse {
 	return ConfigResponse{
+		Bridge:          n.Bridge,
 		SocksListenAddr: s.socksListenAddr(),
 		WebListenAddr:   s.Addr(),
-		BurpAddr:        burpAddr,
-		DirectPorts:     ports,
-		BypassAll:       bypassAll,
+		BurpAddr:        n.BurpAddr,
+		DirectPorts:     n.SortedPorts,
+		BypassAll:       n.BypassAll,
 	}
 }
 
@@ -978,52 +926,7 @@ func (s *Server) socksListenAddr() string {
 	return socks5.DefaultListenAddr
 }
 
-func (s *Server) burpAddr() string {
-	if s.socksServer != nil {
-		return s.socksServer.RoutingConfig().BurpAddr
-	}
-	return s.forwarder.BurpAddr()
-}
-
-func validateHostPort(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", errors.New("address cannot be empty")
-	}
-	host, portStr, err := net.SplitHostPort(trimmed)
-	if err != nil {
-		return "", err
-	}
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return "", errors.New("host cannot be empty")
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return "", errors.New("port must be between 1 and 65535")
-	}
-	return net.JoinHostPort(host, strconv.Itoa(port)), nil
-}
-
-func sameLocalEndpoint(addrA, addrB string) bool {
-	hostA, portA, errA := net.SplitHostPort(addrA)
-	hostB, portB, errB := net.SplitHostPort(addrB)
-	if errA != nil || errB != nil || portA != portB {
-		return false
-	}
-	if strings.EqualFold(hostA, hostB) {
-		return true
-	}
-	return isLocalHost(hostA) && isLocalHost(hostB)
-}
-
-func isLocalHost(h string) bool {
-	if h == "" || strings.EqualFold(h, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
-}
+func (s *Server) burpAddr() string { return s.policy.Snapshot().BurpAddr }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

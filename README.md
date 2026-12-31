@@ -1,6 +1,6 @@
 <div align="center">
   <img src="packaging/logo.svg" width="84" height="84" alt="CS-Burp-Router Logo" />
-  <h1>CS-Burp-Router</h1>
+  <h1>CS-Burp-Router v1.2</h1>
   <p><strong>专为 Windows C/S 客户端打造的智能抓包分流器</strong></p>
   <p>HTTP / HTTPS 自动送入 Burp Suite，数据库与非 HTTP 流量自动直连放行，彻底告别抓包卡死与超时。</p>
 
@@ -68,7 +68,9 @@ Proxy
 
 解压便携包后，**右键 `cs-burp-router.exe` → 选择「以管理员身份运行」**。
 
-启动后会自动弹出浏览器打开本地控制台（`http://127.0.0.1:18080`）。
+启动后浏览器会打开本地控制台（`http://127.0.0.1:18080`）。Burp 地址旁的圆点表示监听端口的 TCP 连通性，橙色提示暂时无法连接。端口可达时仍需单独检查代理配置和证书状态。
+
+默认在 EXE 同目录保存 `cs-burp-router.json`。在临时测试环境可用 `.\cs-burp-router.exe -no-config` 禁用配置文件读写。
 
 > [!TIP]
 > 没有管理员权限也能用！直接双击运行即可降级为本地 SOCKS5 代理模式（`127.0.0.1:10808`），详见下方「进阶用法」。
@@ -90,7 +92,8 @@ Proxy
 
 1. 确保 Burp Suite 已经启动，点击控制台顶部 **「安装证书」**（或在 **「路由设置」** 中点击 **「一键安装证书」**）。
 2. 弹窗会显示当前 Burp 根证书的 **SHA-256 指纹**，核对无误后点击确认导入。
-3. 如果客户端自带独立证书库（如部分 Java 客户端），可点击 **「下载 .der」** 手动导入。
+3. 若系统级证书库写入失败，控制台和日志会显示具体原因及当前用户安装范围。
+4. 如果客户端自带独立证书库（如部分 Java 客户端），可点击 **「下载 .der」** 手动导入。
 
 > [!TIP]
 > 测试结束后，点击控制栏 **「停止」** 结束接管，再到 **「路由设置」→「Burp CA 根证书」→「卸载清理」**，即可一键把根证书从系统移除。
@@ -109,8 +112,10 @@ Proxy
 3. 也可以在弹窗搜索框直接输入**业务服务器 IP 或端口**反查对应进程；如果是短连接，边点客户端边点弹窗右上角 **「刷新」**。
 
 ### 场景 2：某个连接一直卡顿，或不想让它经过 Burp
-在实时连接表中找到这一行，点击最右侧操作列的 **「强制直连」**。
-- 生效后该目标会直接跳过 200ms 协议探测、毫秒级直连，路由动作列会显示 **`覆盖`** 徽标。
+在实时连接表的操作列选择「强制直连」。覆盖只影响之后新建的连接。
+
+- **同一 IP 承载多个域名时**，第一行按 SNI 或 HTTP Host 的域名覆盖。例如只将 `api.corp.local` 直连，其他域名仍按各自规则处理。域名规则默认适用于该域名的所有端口。
+- **整个地址需要直连时**，选择第二行「IP:端口」。命中原始连接地址的规则会跳过 200ms 协议探测。按 SNI 或 HTTP Host 匹配仍需等待读取首包。
 - 随时可在行内点击 **「取消覆盖」**，或在 **「路由设置」→「当前覆盖规则」** 中统一查看与 **「清空全部」**。
 
 ### 场景 3：HTTP/HTTPS 跑在 3306 / 1433 等数据库端口，被默认放行了
@@ -170,7 +175,22 @@ Proxy
 | `-burp` | `127.0.0.1:8080` | 上游 Burp Suite 代理地址（可在控制台热更新） |
 | `-web` | `127.0.0.1:18080` | 本地 Web 控制台回环监听地址 |
 | `-bridge-bin` | 自动探测 | 自定义 `ProxyBridge_CLI.exe` 路径 |
+| `-config <path>` | EXE 同目录的 `cs-burp-router.json` | 读写指定配置文件 |
+| `-no-config` | `false` | 全程禁用配置文件读写，优先于 `-config` |
 | `-no-browser` | `false` | 不自动拉起浏览器，直接在终端打印带访问凭据的完整链接 |
+
+显式命令行参数优先于文件，文件优先于内置默认值。首次无文件时可直接启动。文件损坏时程序会告警并使用默认值。修改路由设置、增删覆盖规则或成功启动接管后，程序在同一目录写入临时文件并同步、关闭、原子替换。重启时会恢复进程选择和匹配策略，需要手动启动接管。全局直连开关、会话令牌、PID 和日志不会写入配置。
+
+可在程序退出后编辑配置。`capacity` 控制连接记录窗口，默认 500 条。下例仅把 `api.corp.local:443` 直连，其余设置沿用默认值。
+
+```json
+{
+  "version": 1,
+  "capacity": 500,
+  "overrides": [{"target": "api.corp.local:443", "action": "Direct"}],
+  "bridge": {"processes": ["client.exe"], "targetDomains": "*"}
+}
+```
 
 **默认直连端口白名单**：`21 (FTP)`, `22 (SSH)`, `25 (SMTP)`, `1433 (MSSQL)`, `1521 (Oracle)`, `3306 (MySQL)`, `5432 (PostgreSQL)`, `6379 (Redis)`, `27017 (MongoDB)`。
 
@@ -185,7 +205,11 @@ Proxy
 2. **全局直连 (`BypassAll`)**：开启后所有新建连接立即直连。
 3. **单目标覆盖 (`Pinned`)**：按 `精确 host:port > host` 匹配，立即执行强制直连或强制进 Burp。
 4. **直连端口白名单 (`FastPath`)**：跳过首包窥探，避免 Server-Speaks-First 协议握手阻塞。
-5. **首包协议窥探 (`Peek`)**：200ms 短超时无损读取前 8 字节识别 HTTP / TLS（命中 TLS 时额外最多 100ms 补读完整 ClientHello 解析 SNI 与版本，上限 4096 字节），其余协议原样回放字节直连。
+5. **首包协议窥探**在 200ms 内增量识别协议。明确不匹配的短包立即返回。TLS 可额外用 100ms 补读 ClientHello，最多 4096 字节。HTTP Host 仅从已读数据提取。
+6. **域名覆盖**按 `SNI:端口 > SNI > HTTP Host:端口 > HTTP Host` 匹配，端口取自原始连接。命中前置规则的连接不会进入这一步。
+7. **默认分流**将 HTTP 和 TLS 送入 Burp，未知 TCP 直连，空连接关闭时不拨号。
+
+Web 和 SOCKS5 共用原子发布的只读策略快照。按原始目标强制进 Burp 时，路由器先建立 CONNECT 隧道，成功后再应答 SOCKS5，并从中继首块数据补充协议信息。连接表通过 SSE 合并更新，显示累计统计、耗时与双向字节数。
 
 ```mermaid
 flowchart LR
@@ -201,7 +225,8 @@ flowchart LR
         Bypass["回环保护 / 全局直连"]
         Pin["单目标覆盖规则 Pinned"]
         FastPath["直连端口白名单 FastPath"]
-        Peek["首包窥探 200ms + TLS SNI 解析"]
+        Peek["首包窥探 + SNI / HTTP Host"]
+        Logical["按逻辑域名匹配覆盖"]
         WebUI["Web 控制台 127.0.0.1:18080"]
     end
 
@@ -219,8 +244,9 @@ flowchart LR
     Pin -- "未命中" --> FastPath
     FastPath -- "命中白名单" --> Server
     FastPath -- "其他端口" --> Peek
-    Peek -- "HTTP / TLS" --> Burp --> Server
-    Peek -- "未知 TCP / 超时" --> Server
+    Peek --> Logical
+    Logical -- "强制进 Burp 或默认 HTTP / TLS" --> Burp --> Server
+    Logical -- "强制直连或默认未知 TCP" --> Server
 
     S5 -. "实时连接 / SNI / 状态" .-> WebUI
     WebUI -. "热更新规则 / 单目标覆盖" .-> S5
@@ -238,7 +264,7 @@ flowchart LR
 .\scripts\build.ps1
 ```
 
-脚本会自动生成嵌入式 Windows PE 资源、执行 `go vet` 与 `go test -race`，并打包便携包到 `dist/cs-burp-router-windows-amd64.zip`。
+脚本从 `packaging/version.txt` 读取版本，注入 Go 程序、manifest 和 Windows PE 资源、执行 `go vet` 与 `go test -race`，并打包便携包到 `dist/cs-burp-router-windows-amd64.zip`。发布前检查 PE 文件和产品版本、内嵌清单与 ZIP 各条目的 SHA-256。前端直接嵌入原生 ES Modules。安装 Node 后可额外运行 `node --test internal/web/js_test/frontend.test.mjs`。
 
 </details>
 

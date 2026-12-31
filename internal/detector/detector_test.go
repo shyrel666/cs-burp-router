@@ -276,6 +276,16 @@ func TestParseHTTPHost(t *testing.T) {
 		"Host: [2001:DB8::1]:80\r\n":       "2001:db8::1",
 		"Host: [::1]\n":                    "::1",
 		"X-Host: other\nHost: 127.0.0.1\n": "127.0.0.1",
+		"Host: Foo.Bar.:81\r\n":            "foo.bar",
+		"Host: [2001:0DB8:0:0:0:0:0:1]\n":  "2001:db8::1",
+		"Host: foo@corp:80\n":              "",
+		"Host: bad/x\n":                    "",
+		"Host: foo:0\n":                    "",
+		"Host: good:bogus\n":               "",
+		"Host: [fe80::1%2]:80\n":           "",
+		"Host: bad\x00.example\n":          "",
+		"Host: a\nHost: b\n":               "",
+		"Host: a\n b\n":                    "",
 		"Host: incomplete":                 "",
 		"\r\nHost: body\r\n":               "",
 		"X: " + string(bytes.Repeat([]byte("a"), 4096)) + "\nHost: late\n": "",
@@ -308,4 +318,13 @@ func TestDetectorConcurrencyRace(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestInspectChunkDoesNotWaitOrReadPastChunk(t *testing.T) {
+	for _, raw := range []string{"G", "GET / HTTP/1.1\r\nHost: partial", "\x16\x03\x01"} {
+		result := InspectChunk([]byte(raw))
+		if result.Protocol != Classify([]byte(raw)) || result.HTTPHost != "" || result.SNI != "" || string(result.Buffered) != raw {
+			t.Fatal(result)
+		}
+	}
 }

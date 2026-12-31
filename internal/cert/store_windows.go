@@ -3,7 +3,7 @@
 package cert
 
 import (
-	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
@@ -94,8 +94,8 @@ func enumerateRootCertificates(store syscall.Handle, visit func(*syscall.CertCon
 	}
 }
 
-func (windowsCertStore) Inspect(fingerprintSHA1 string) (bool, []string, int, error) {
-	wantFP := strings.ToUpper(strings.TrimSpace(fingerprintSHA1))
+func (windowsCertStore) Inspect(fingerprintSHA256 string) (bool, []string, int, error) {
+	wantFP := strings.ToUpper(strings.TrimSpace(fingerprintSHA256))
 	var matchedScopes []string
 	legacyFingerprints := make(map[string]struct{})
 	var inspectErr error
@@ -114,7 +114,7 @@ func (windowsCertStore) Inspect(fingerprintSHA1 string) (bool, []string, int, er
 				return true
 			}
 			raw := unsafe.Slice(ctx.EncodedCert, int(ctx.Length))
-			sum := sha1.Sum(raw)
+			sum := sha256.Sum256(raw)
 			fp := strings.ToUpper(hex.EncodeToString(sum[:]))
 
 			if wantFP != "" && fp == wantFP {
@@ -150,21 +150,26 @@ func (windowsCertStore) Inspect(fingerprintSHA1 string) (bool, []string, int, er
 	return len(matchedScopes) > 0, matchedScopes, len(legacyFingerprints), inspectErr
 }
 
-func (windowsCertStore) InstallRootCA(rawDER []byte, preferMachine bool) (string, error) {
+func (windowsCertStore) InstallRootCA(rawDER []byte, preferMachine bool) (string, string, error) {
+	return installRoot(rawDER, preferMachine, addDERToRootStore)
+}
+
+func installRoot(rawDER []byte, preferMachine bool, add func(uint32, []byte) error) (string, string, error) {
 	if len(rawDER) == 0 {
-		return "", fmt.Errorf("empty DER payload")
+		return "", "", errors.New("empty DER payload")
 	}
-
+	var warn string
 	if preferMachine {
-		if err := addDERToRootStore(certSystemStoreLocalMachine, rawDER); err == nil {
-			return "LocalMachine", nil
+		err := add(certSystemStoreLocalMachine, rawDER)
+		if err == nil {
+			return "LocalMachine", "", nil
 		}
+		warn = fmt.Sprintf("LocalMachine 写入失败 (%v)，改为安装到 CurrentUser", err)
 	}
-
-	if err := addDERToRootStore(certSystemStoreCurrentUser, rawDER); err != nil {
-		return "", err
+	if err := add(certSystemStoreCurrentUser, rawDER); err != nil {
+		return "", warn, err
 	}
-	return "CurrentUser", nil
+	return "CurrentUser", warn, nil
 }
 
 func addDERToRootStore(locationFlag uint32, rawDER []byte) error {
@@ -189,8 +194,8 @@ func addDERToRootStore(locationFlag uint32, rawDER []byte) error {
 	return nil
 }
 
-func (windowsCertStore) RemoveBurpCAs(fingerprintSHA1 string, isAdmin bool) (int, string, error) {
-	wantFP := strings.ToUpper(strings.TrimSpace(fingerprintSHA1))
+func (windowsCertStore) RemoveBurpCAs(fingerprintSHA256 string, isAdmin bool) (int, string, error) {
+	wantFP := strings.ToUpper(strings.TrimSpace(fingerprintSHA256))
 	totalRemoved := 0
 	var warnings []string
 	var removeErr error
@@ -284,7 +289,7 @@ func matchesFingerprint(ctx *syscall.CertContext, wantFP string) bool {
 	if wantFP == "" || ctx.EncodedCert == nil || ctx.Length == 0 {
 		return false
 	}
-	sum := sha1.Sum(unsafe.Slice(ctx.EncodedCert, int(ctx.Length)))
+	sum := sha256.Sum256(unsafe.Slice(ctx.EncodedCert, int(ctx.Length)))
 	return strings.EqualFold(hex.EncodeToString(sum[:]), wantFP)
 }
 

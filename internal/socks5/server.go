@@ -9,14 +9,16 @@ import (
 	"log"
 	"net"
 	"runtime"
+	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"cs-burp-router/internal/detector"
 	"cs-burp-router/internal/forwarder"
+	"cs-burp-router/internal/netutil"
+	"cs-burp-router/internal/policy"
 )
 
 const (
@@ -50,12 +52,12 @@ const (
 )
 
 // RouteAction 表示连接最终执行的路由转发动作。
-type RouteAction string
+type RouteAction = policy.RouteAction
 
 const (
-	ActionBurp     RouteAction = "Burp"
-	ActionDirect   RouteAction = "Direct"
-	ActionRejected RouteAction = "Rejected"
+	ActionBurp     = policy.ActionBurp
+	ActionDirect   = policy.ActionDirect
+	ActionRejected = policy.ActionRejected
 )
 
 // DecisionEvent 记录单条连接完成协议识别后的路由决策信息。
@@ -94,7 +96,7 @@ type ConnStartEvent struct {
 	WeakTLS    bool
 }
 
-// ConnEndStats 从路由决策开始计时，包含拨号和隧道握手耗时，字节数仅含应用数据。
+// ConnEndStats 从 Peek 前开始计时，包含协议探测、拨号和隧道握手耗时，字节数仅含应用数据。
 type ConnEndStats struct {
 	Duration  time.Duration
 	BytesUp   int64
@@ -106,6 +108,8 @@ type ConnEndStats struct {
 type LifecycleHooks struct {
 	// OnConnStart 在完成路由决策进入 Active 状态时触发，返回追踪记录 ID。
 	OnConnStart func(ev ConnStartEvent) uint64
+	// OnConnMetaUpdate 在强制进 Burp 后由上行中继协程补写首包元数据。
+	OnConnMetaUpdate func(id uint64, meta detector.Result)
 	// OnConnEnd 在连接关闭或出错结束时触发；err == nil 表示 Closed，err != nil 表示 Error。
 	OnConnEnd func(id uint64, err error)
 	// OnConnEndStats 在连接结束时报告统计，可与 OnConnEnd 同时使用。
@@ -114,6 +118,7 @@ type LifecycleHooks struct {
 
 // Config 定义本地 SOCKS5 服务端的配置项。
 type Config struct {
+	Policy           *policy.Store
 	ListenAddr       string
 	Detector         *detector.Detector
 	Forwarder        *forwarder.Forwarder
@@ -140,11 +145,7 @@ type RoutingConfig struct {
 }
 
 // RoutingUpdate 指定一次配置提交中要更新的字段。
-type RoutingUpdate struct {
-	BurpAddr    *string
-	DirectPorts *[]uint16
-	BypassAll   *bool
-}
+type RoutingUpdate = policy.Update
 
 // Server 是串联协议窥探与双通道转发的本地无认证 SOCKS5 服务端。
 type Server struct {
@@ -158,9 +159,7 @@ type Server struct {
 	hooks            LifecycleHooks
 	logger           *log.Logger
 
-	routingMu sync.RWMutex
-	bypassAll bool
-	overrides map[string]RouteAction
+	policy *policy.Store
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -188,6 +187,14 @@ func NewServer(cfg Config) *Server {
 	if fwd == nil {
 		fwd = forwarder.NewDefault()
 	}
+	store := cfg.Policy
+	if store == nil {
+		store = policy.New()
+		addr, ports := fwd.BurpAddr(), det.DirectPorts()
+		_, _ = store.Update(policy.Update{BurpAddr: &addr, DirectPorts: &ports, BypassAll: &cfg.BypassAll})
+	}
+	det.UsePolicy(store)
+	fwd.UsePolicy(store)
 	hsTimeout := cfg.HandshakeTimeout
 	if hsTimeout <= 0 {
 		hsTimeout = DefaultHandshakeTimeout
@@ -209,8 +216,7 @@ func NewServer(cfg Config) *Server {
 		onDecision:       cfg.OnDecision,
 		hooks:            cfg.Hooks,
 		logger:           cfg.Logger,
-		bypassAll:        cfg.BypassAll,
-		overrides:        make(map[string]RouteAction),
+		policy:           store,
 		ctx:              ctx,
 		cancel:           cancel,
 		conns:            make(map[net.Conn]struct{}),
@@ -228,111 +234,32 @@ func (s *Server) Addr() string {
 	return s.listenAddr
 }
 
-// BypassAll 返回当前全局直连开关状态（并发安全）。
-func (s *Server) BypassAll() bool {
-	s.routingMu.RLock()
-	defer s.routingMu.RUnlock()
-	return s.bypassAll
+func (s *Server) Policy() *policy.Store { return s.policy }
+func (s *Server) BypassAll() bool       { return s.policy.Snapshot().BypassAll }
+func (s *Server) SetBypassAll(v bool)   { _, _ = s.policy.Update(policy.Update{BypassAll: &v}) }
+
+func routingConfig(n *policy.Snapshot) RoutingConfig {
+	return RoutingConfig{n.BurpAddr, slices.Clone(n.SortedPorts), n.BypassAll}
+}
+func (s *Server) RoutingConfig() RoutingConfig { return routingConfig(s.policy.Snapshot()) }
+func (s *Server) UpdateRoutingConfig(u RoutingUpdate) RoutingConfig {
+	n, _ := s.policy.Update(u)
+	return routingConfig(n)
+}
+func (s *Server) routeForPort(port uint16) (string, bool, bool) {
+	n := s.policy.Snapshot()
+	_, ok := n.DirectPorts[port]
+	return n.BurpAddr, n.BypassAll, ok
 }
 
-// SetBypassAll 动态更新全局直连开关状态，对后续新连接立即生效（并发安全）。
-func (s *Server) SetBypassAll(v bool) {
-	s.routingMu.Lock()
-	s.bypassAll = v
-	s.routingMu.Unlock()
-}
-
-// RoutingConfig 获取一份一致的路由配置快照。
-func (s *Server) RoutingConfig() RoutingConfig {
-	s.routingMu.RLock()
-	defer s.routingMu.RUnlock()
-	return s.routingConfigLocked()
-}
-
-// UpdateRoutingConfig 同时更新本次提交的所有字段，并返回更新后的快照。
-func (s *Server) UpdateRoutingConfig(update RoutingUpdate) RoutingConfig {
-	s.routingMu.Lock()
-	defer s.routingMu.Unlock()
-	if update.BurpAddr != nil {
-		s.forwarder.SetBurpAddr(*update.BurpAddr)
-	}
-	if update.DirectPorts != nil {
-		s.detector.SetDirectPorts(*update.DirectPorts)
-	}
-	if update.BypassAll != nil {
-		s.bypassAll = *update.BypassAll
-	}
-	return s.routingConfigLocked()
-}
-
-func (s *Server) routingConfigLocked() RoutingConfig {
-	return RoutingConfig{
-		BurpAddr:    s.forwarder.BurpAddr(),
-		DirectPorts: s.detector.DirectPorts(),
-		BypassAll:   s.bypassAll,
-	}
-}
-
-func (s *Server) routeForPort(port uint16) (burpAddr string, bypassAll, directPort bool) {
-	s.routingMu.RLock()
-	defer s.routingMu.RUnlock()
-	return s.forwarder.BurpAddr(), s.bypassAll, s.detector.IsDirectPort(port)
-}
-
-func (s *Server) routeForTarget(host string, port uint16) (burpAddr string, bypassAll bool, overrideAction RouteAction, overridePinned bool, directPort bool) {
-	s.routingMu.RLock()
-	defer s.routingMu.RUnlock()
-	overrideAction, overridePinned = matchOverrideMap(s.overrides, host, port)
-	return s.forwarder.BurpAddr(), s.bypassAll, overrideAction, overridePinned, s.detector.IsDirectPort(port)
-}
-
-// SetOverride 添加或更新单条目标路由覆盖规则（支持 host:port 或 host，并发安全）。
 func (s *Server) SetOverride(target string, action RouteAction) (OverrideRule, error) {
-	normTarget, err := NormalizeOverrideTarget(target)
-	if err != nil {
-		return OverrideRule{}, err
-	}
-	if err := ValidateOverrideAction(action); err != nil {
-		return OverrideRule{}, err
-	}
-	s.routingMu.Lock()
-	s.overrides[normTarget] = action
-	s.routingMu.Unlock()
-	return OverrideRule{Target: normTarget, Action: action}, nil
+	return s.policy.SetOverride(target, action)
 }
-
-// DeleteOverride 移除指定目标的覆盖规则，返回规则此前是否存在（并发安全）。
-func (s *Server) DeleteOverride(target string) (bool, error) {
-	normTarget, err := NormalizeOverrideTarget(target)
-	if err != nil {
-		return false, err
-	}
-	s.routingMu.Lock()
-	_, existed := s.overrides[normTarget]
-	delete(s.overrides, normTarget)
-	s.routingMu.Unlock()
-	return existed, nil
-}
-
-// ClearOverrides 清空当前全部目标覆盖规则（并发安全）。
-func (s *Server) ClearOverrides() {
-	s.routingMu.Lock()
-	clear(s.overrides)
-	s.routingMu.Unlock()
-}
-
-// Overrides 返回按目标升序排列的全部覆盖规则快照（并发安全）。
-func (s *Server) Overrides() []OverrideRule {
-	s.routingMu.RLock()
-	defer s.routingMu.RUnlock()
-	return listOverrideMap(s.overrides)
-}
-
-// MatchOverride 检查目标是否命中覆盖规则（精确 host:port 优先于 host，并发安全）。
-func (s *Server) MatchOverride(targetHost string, targetPort uint16) (RouteAction, bool) {
-	s.routingMu.RLock()
-	defer s.routingMu.RUnlock()
-	return matchOverrideMap(s.overrides, targetHost, targetPort)
+func (s *Server) DeleteOverride(target string) (bool, error) { return s.policy.DeleteOverride(target) }
+func (s *Server) ClearOverrides()                            { s.policy.ClearOverrides() }
+func (s *Server) Overrides() []OverrideRule                  { return slices.Clone(s.policy.Snapshot().SortedRules) }
+func (s *Server) MatchOverride(host string, port uint16) (RouteAction, bool) {
+	return s.policy.MatchOverride(host, port)
 }
 
 // Detector 返回当前关联的协议探测器实例。
@@ -347,7 +274,7 @@ func (s *Server) Forwarder() *forwarder.Forwarder {
 
 // ListenAndServe 在配置的 ListenAddr 上启动 TCP 监听并持续处理连接。
 func (s *Server) ListenAndServe() error {
-	ln, err := net.Listen("tcp", s.listenAddr)
+	ln, err := netutil.ListenLoopback(s.listenAddr)
 	if err != nil {
 		return fmt.Errorf("socks5 listen %s: %w", s.listenAddr, err)
 	}
@@ -484,7 +411,7 @@ func (s *Server) handleConn(clientConn net.Conn) {
 	now := time.Now()
 
 	// 阻止连接回 SOCKS5 服务端自身监听端口，防止自连接死循环。
-	if isSameEndpoint(targetHost, targetPort, s.Addr()) {
+	if netutil.IsSameEndpoint(targetHost, targetPort, s.Addr()) {
 		_ = writeReply(clientConn, repNotAllowed)
 		rejectErr := fmt.Errorf("rejected self-loopback connection to socks5 %s", targetAddr)
 		connID := s.emitConnStart(ConnStartEvent{
@@ -502,7 +429,10 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		return
 	}
 
-	burpAddr, bypassAll, overrideAction, overridePinned, directPort := s.routeForTarget(targetHost, targetPort)
+	snap := s.policy.Snapshot()
+	burpAddr := snap.BurpAddr
+	overrideAction, overridePinned := snap.MatchOverride(targetHost, targetPort)
+	_, directPort := snap.DirectPorts[targetPort]
 	action := ActionDirect
 	protocol := detector.ProtoUnknown
 	decisionTime := now
@@ -521,7 +451,7 @@ func (s *Server) handleConn(clientConn net.Conn) {
 	switch {
 	case s.shouldBypassBurp(targetHost, targetPort, burpAddr):
 		reason, trackProto = "loopback-bypass", "Loopback"
-	case bypassAll:
+	case snap.BypassAll:
 		reason, trackProto = "bypass-all", "FastPath"
 	case overridePinned:
 		pinned = true
@@ -529,11 +459,6 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		trackProto = "Pinned"
 		if overrideAction == ActionBurp {
 			reason = "override-burp"
-			if err := writeReply(clientConn, repSuccess); err != nil {
-				s.logf("write socks5 success reply to %s: %v", clientAddr, err)
-				return
-			}
-			replied = true
 		} else {
 			reason = "override-direct"
 		}
@@ -576,10 +501,16 @@ func (s *Server) handleConn(clientConn net.Conn) {
 		tlsVersion = result.TLSVersion
 		weakTLS = result.WeakTLS
 		buffered = result.Buffered
-		switch protocol {
-		case detector.ProtoHTTP:
+		switch override, source, ok := logicalOverride(snap, targetHost, targetPort, result); {
+		case ok:
+			action, pinned = override, true
+			reason = "override-" + source + "-direct"
+			if action == ActionBurp {
+				reason = "override-" + source + "-burp"
+			}
+		case protocol == detector.ProtoHTTP:
 			action, reason = ActionBurp, "peek-http"
-		case detector.ProtoTLS:
+		case protocol == detector.ProtoTLS:
 			action, reason = ActionBurp, "peek-tls"
 		default:
 			reason = "peek-unknown"
@@ -619,6 +550,8 @@ func (s *Server) handleConn(clientConn net.Conn) {
 
 	var stats forwarder.RelayStats
 	switch {
+	case action == ActionBurp && !replied:
+		stats, err = s.forwardPinnedBurp(clientConn, burpAddr, targetAddr, connID)
 	case action == ActionBurp:
 		stats, err = s.forwarder.BurpAtWithStats(s.ctx, clientConn, burpAddr, targetAddr, buffered)
 	case replied:
@@ -626,10 +559,44 @@ func (s *Server) handleConn(clientConn net.Conn) {
 	default:
 		stats, err = s.forwardDirect(clientConn, targetAddr)
 	}
-	s.emitConnEnd(connID, decisionTime, stats, s.normalizeForwardErr(err))
+	s.emitConnEnd(connID, now, stats, s.normalizeForwardErr(err))
 	if err != nil && !s.isClosed() {
 		s.logf("forward (%s) %s error: %v", action, targetAddr, err)
 	}
+}
+
+// Use the original target port even if the HTTP authority includes a port.
+func logicalOverride(snap *policy.Snapshot, target string, port uint16, r detector.Result) (RouteAction, string, bool) {
+	if len(snap.Overrides) == 0 {
+		return "", "", false
+	}
+	for _, candidate := range []struct{ name, source string }{{r.SNI, "sni"}, {r.HTTPHost, "host"}} {
+		host := netutil.NormalizeHost(candidate.name)
+		if host == "" || host == target {
+			continue
+		}
+		if a, ok := snap.MatchOverride(host, port); ok {
+			return a, candidate.source, true
+		}
+	}
+	return "", "", false
+}
+
+func (s *Server) forwardPinnedBurp(client net.Conn, burpAddr, target string, id uint64) (forwarder.RelayStats, error) {
+	upstream, buf, err := s.forwarder.DialBurpConnect(s.ctx, burpAddr, target)
+	if err != nil {
+		_ = writeReply(client, directFailureReply(err))
+		return forwarder.RelayStats{}, err
+	}
+	if err = writeConnectReply(client, upstream.LocalAddr()); err != nil {
+		_ = upstream.Close()
+		return forwarder.RelayStats{}, err
+	}
+	var opts forwarder.RelayOptions
+	if update := s.hooks.OnConnMetaUpdate; update != nil {
+		opts.OnFirstChunk = func(b []byte) { update(id, detector.InspectChunk(b)) }
+	}
+	return forwarder.RelayWithStats(s.ctx, client, upstream, nil, buf, opts)
 }
 
 func (s *Server) forwardDirect(clientConn net.Conn, targetAddr string) (forwarder.RelayStats, error) {
@@ -677,11 +644,11 @@ func (s *Server) normalizeForwardErr(err error) error {
 }
 
 func (s *Server) shouldBypassBurp(targetHost string, targetPort uint16, burpAddr string) bool {
-	if isSameEndpoint(targetHost, targetPort, burpAddr) {
+	if netutil.IsSameEndpoint(targetHost, targetPort, burpAddr) {
 		return true
 	}
 	for _, addr := range s.bypassAddrs {
-		if isSameEndpoint(targetHost, targetPort, addr) {
+		if netutil.IsSameEndpoint(targetHost, targetPort, addr) {
 			return true
 		}
 	}
@@ -828,12 +795,12 @@ func readConnectRequest(conn net.Conn) (string, uint16, error) {
 		_ = writeReply(conn, repGeneralFailure)
 		return "", 0, errors.New("invalid target port 0")
 	}
-	if err := forwarder.ValidateTargetAddr(net.JoinHostPort(host, strconv.Itoa(int(port)))); err != nil {
+	if err := netutil.ValidateConnectTarget(net.JoinHostPort(host, strconv.Itoa(int(port)))); err != nil {
 		_ = writeReply(conn, repHostUnreachable)
 		return "", 0, err
 	}
 
-	return host, port, nil
+	return netutil.NormalizeHost(host), port, nil
 }
 
 func writeReply(conn net.Conn, rep byte) error {
@@ -867,49 +834,4 @@ func writeConnectReply(conn net.Conn, localAddr net.Addr) error {
 	reply = binary.BigEndian.AppendUint16(reply, uint16(addr.Port))
 	_, err := conn.Write(reply)
 	return err
-}
-
-// isSameEndpoint 判断 (targetHost, targetPort) 是否指向 endpointAddr 同一地址端口（兼容 IPv4/IPv6/localhost 回环等价）。
-func isSameEndpoint(targetHost string, targetPort uint16, endpointAddr string) bool {
-	if endpointAddr == "" {
-		return false
-	}
-	epHost, epPortStr, err := net.SplitHostPort(endpointAddr)
-	if err != nil {
-		return false
-	}
-	epPortNum, err := strconv.ParseUint(epPortStr, 10, 16)
-	if err != nil || uint16(epPortNum) != targetPort {
-		return false
-	}
-
-	targetNorm := normalizeHost(targetHost)
-	epNorm := normalizeHost(epHost)
-	if targetNorm != "" && strings.EqualFold(targetNorm, epNorm) {
-		return true
-	}
-	if isLoopbackOrUnspecified(targetNorm) && isLoopbackOrUnspecified(epNorm) {
-		return true
-	}
-	return false
-}
-
-func normalizeHost(h string) string {
-	h = strings.TrimSpace(h)
-	h = strings.TrimSuffix(h, ".")
-	if ip := net.ParseIP(h); ip != nil {
-		return ip.String()
-	}
-	return strings.ToLower(h)
-}
-
-func isLoopbackOrUnspecified(host string) bool {
-	if host == "" || strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	return ip.IsLoopback() || ip.IsUnspecified()
 }

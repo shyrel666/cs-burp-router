@@ -148,6 +148,7 @@
       <div class="intercept-actions">
         <button type="button" id="summaryConfigBtn" class="route-summary" title="点击修改上游 Burp 地址与直连端口">
           <span>Burp</span>
+          <span id="burpHealth" class="burp-health" role="img" aria-label="正在检查连接"></span>
           <code id="burpAddrTopDisplay">127.0.0.1:8080</code>
           <span class="summary-sep">·</span>
           <span id="portsCountSummary">9 端口直连</span>
@@ -290,7 +291,7 @@
           <span class="form-label">当前覆盖规则 <span id="overridesCountBadge" class="count-pill">0</span></span>
           <button type="button" id="clearOverridesBtn" class="link-btn hidden">清空全部</button>
         </div>
-        <p class="form-desc">针对指定 host:port 或 host 的单目标覆盖规则，优先于端口白名单与协议窥探（全局直连开启时除外）。</p>
+        <p class="form-desc">原始目标覆盖优先于直连端口。裸 IP 的域名规则在识别 SNI 或 HTTP Host 后生效。全局直连优先于所有覆盖。</p>
         <div id="overridesChipsList" class="override-chips"></div>
         <div id="overridesEmptyHint" class="override-empty">暂无覆盖规则，可在连接表操作列一键覆盖任意目标路由。</div>
       </div>

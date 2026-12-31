@@ -1230,6 +1230,20 @@ select {
   max-width: 100%;
 }
 
+.ops-stack {
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.ops-key {
+  max-width: 165px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
 .ops-muted {
   color: var(--text-muted);
   font-size: 12px;
@@ -1833,3 +1847,13 @@ select {
     width: 170px;
   }
 }
+
+.burp-health {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+.burp-health.online { background: var(--signal-direct); }
+.burp-health.offline { background: var(--signal-warn); box-shadow: 0 0 0 3px var(--signal-warn-soft); }

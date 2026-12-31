@@ -10,7 +10,7 @@
 !third_party/proxybridge/*.exe
 !third_party/proxybridge/*.dll
 !third_party/proxybridge/*.sys
-!cmd/router/rsrc_windows_amd64.syso
+!cmd/router/rsrc/rsrc_windows_amd64.syso
 
 # Go test / coverage / workspace files
 *.test

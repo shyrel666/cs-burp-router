@@ -33,7 +33,32 @@ export function formatProcessSubtitle(meta) {
   return win || desc;
 }
 
-export function createProcessController({ state, els, apiFetch, showToast }) {
+export function createProcessController({ apiFetch, showToast }) {
+  const state = {
+    selectedProcs: [],
+    processesEdited: false,
+    runningProcesses: [],
+    processMetaMap: {},
+    procFilter: "",
+    onlyActiveOutbound: false,
+  };
+  const els = {
+    procInputArea: document.getElementById("procInputArea"),
+    selectedProcsChips: document.getElementById("selectedProcsChips"),
+    procAddInput: document.getElementById("procAddInput"),
+    bridgeProcsInput: document.getElementById("bridgeProcsInput"),
+    refreshProcsBtn: document.getElementById("refreshProcsBtn"),
+    procPickerDrawer: document.getElementById("procPickerDrawer"),
+    procFilterInput: document.getElementById("procFilterInput"),
+    procMatchCount: document.getElementById("procMatchCount"),
+    onlyActiveOutboundToggle: document.getElementById("onlyActiveOutboundToggle"),
+    activeProcsHint: document.getElementById("activeProcsHint"),
+    reloadProcsBtn: document.getElementById("reloadProcsBtn"),
+    closePickerBtn: document.getElementById("closePickerBtn"),
+    procCheckboxList: document.getElementById("procCheckboxList"),
+  };
+
+
   function syncSelectedProcsUI() {
     els.bridgeProcsInput.value = state.selectedProcs.join(", ");
     els.procAddInput.placeholder =
@@ -349,7 +374,12 @@ export function createProcessController({ state, els, apiFetch, showToast }) {
   });
 
   return {
-    syncSelectedProcsUI,
+    selected: () => state.selectedProcs.slice(),
+    restore(list) {
+      if (state.processesEdited) return;
+      state.selectedProcs = normalizeProcs(list);
+      syncSelectedProcsUI();
+    },
     addProcsFromText,
     ingestProcessData,
     renderProcessPicker,

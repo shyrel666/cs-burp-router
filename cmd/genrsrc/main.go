@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"unicode/utf16"
 )
 
@@ -31,8 +32,8 @@ const (
 func main() {
 	manifestPath := flag.String("manifest", "packaging/cs-burp-router.exe.manifest", "Path to application XML manifest")
 	iconPath := flag.String("icon", "packaging/cs-burp-router.ico", "Optional path to application .ico file")
-	outPath := flag.String("out", "cmd/router/rsrc_windows_amd64.syso", "Output .syso file path")
-	versionStr := flag.String("version", "1.1.0.0", "Four-part version string")
+	outPath := flag.String("out", "cmd/router/rsrc/rsrc_windows_amd64.syso", "Output .syso file path")
+	versionStr := flag.String("version", "", "Four-part version string")
 	genAssets := flag.Bool("gen-assets", false, "Regenerate SVG, PNG, ICO, and Web favicon assets from vector definition")
 	flag.Parse()
 
@@ -58,6 +59,20 @@ func main() {
 		}
 	}
 
+	if *versionStr == "" {
+		b, err := os.ReadFile("packaging/version.txt")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		*versionStr = strings.TrimSpace(string(b))
+	}
+	var v [4]uint16
+	if _, err := fmt.Sscanf(*versionStr, "%d.%d.%d.%d", &v[0], &v[1], &v[2], &v[3]); err != nil || fmt.Sprintf("%d.%d.%d.%d", v[0], v[1], v[2], v[3]) != *versionStr {
+		fmt.Fprintln(os.Stderr, "expected four unsigned 16-bit version components")
+		os.Exit(1)
+	}
+	manifestBytes = bytes.ReplaceAll(manifestBytes, []byte("{{VERSION}}"), []byte(*versionStr))
 	versionBlob := buildVSVersionInfo(*versionStr)
 	sysoBytes, err := buildCOFFResourceObject(versionBlob, manifestBytes, icoBytes)
 	if err != nil {

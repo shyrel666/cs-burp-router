@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"net"
 	"strings"
+
+	"cs-burp-router/internal/netutil"
 )
 
 var httpMethodPrefixes = [...]string{
@@ -42,24 +44,35 @@ func matchCandidatePrefix(buf []byte) (matched Protocol, mayStillMatch bool) {
 func ParseHTTPHost(buf []byte) string {
 	buf = buf[:min(len(buf), 4096)]
 	_, headers, _ := bytes.Cut(buf, []byte("\n"))
+	var result string
 	for len(headers) > 0 {
 		line, rest, ok := bytes.Cut(headers, []byte("\n"))
 		line = bytes.TrimSuffix(line, []byte("\r"))
 		if !ok || len(line) == 0 {
 			break
 		}
+		if result != "" && (line[0] == ' ' || line[0] == '\t') {
+			return ""
+		}
 		headers = rest
 		name, value, ok := bytes.Cut(line, []byte(":"))
 		if !ok || !bytes.EqualFold(name, []byte("Host")) {
 			continue
 		}
-		host := string(bytes.TrimSpace(value))
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-			host = host[1 : len(host)-1]
+		if result != "" {
+			return ""
 		}
-		return strings.ToLower(strings.TrimSpace(host))
+		host := string(bytes.Trim(value, " \t"))
+		if strings.Contains(host, ":") && !strings.HasSuffix(host, "]") {
+			if netutil.ValidateConnectTarget(host) != nil {
+				return ""
+			}
+			host, _, _ = net.SplitHostPort(host)
+		}
+		result = netutil.NormalizeHost(host)
+		if result == "" {
+			return ""
+		}
 	}
-	return ""
+	return result
 }

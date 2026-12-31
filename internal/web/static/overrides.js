@@ -1,11 +1,27 @@
 // Per-Target Route Overrides (Pinning) ES Module
 
 function normalizeHost(raw) {
-  let h = String(raw || "").trim();
-  while (h.endsWith(".")) {
-    h = h.slice(0, -1);
+  const h = String(raw || "").trim().toLowerCase();
+  if (!h.includes(":")) {
+    const name = h.replace(/\.$/, "");
+    if (name.length > 253 || name.split(".").some(label =>
+      !/^[a-z0-9_-]{1,63}$/.test(label) || label.startsWith("-") || label.endsWith("-")
+    )) return "";
+    return name;
   }
-  return h.toLowerCase();
+  if (!/^[0-9a-f:.]+$/.test(h)) return "";
+  try {
+    // The URL parser canonicalizes IPv6 locally, including zero compression.
+    const ip = new URL("ipv6://[" + h + "]").hostname.slice(1, -1);
+    const mapped = /^::ffff:([a-f0-9]+):([a-f0-9]+)$/.exec(ip);
+    if (!mapped) return ip;
+    return mapped.slice(1).flatMap(hex => {
+      const word = parseInt(hex, 16);
+      return [word >> 8, word & 255];
+    }).join(".");
+  } catch {
+    return "";
+  }
 }
 
 export function splitTargetHostPort(target) {
@@ -18,10 +34,11 @@ export function splitTargetHostPort(target) {
     if (closeIdx > 1) {
       const host = raw.slice(1, closeIdx);
       const rest = raw.slice(closeIdx + 1);
-      if (rest.startsWith(":") && /^\d+$/.test(rest.slice(1))) {
+      if (host.includes(":") && rest.startsWith(":") && /^\d+$/.test(rest.slice(1))) {
         return { host, port: rest.slice(1) };
       }
-      return { host, port: "" };
+      if (!rest && host.includes(":")) return { host, port: "" };
+      return { host: "", port: "" };
     }
   }
 
@@ -42,13 +59,46 @@ export function normalizeTargetKey(target) {
   const normHost = normalizeHost(host);
   if (!normHost) return "";
   if (!port) return normHost;
+  if (+port < 1 || +port > 65535) return "";
   if (normHost.includes(":")) {
-    return "[" + normHost + "]:" + port;
+    return "[" + normHost + "]:" + Number(port);
   }
-  return normHost + ":" + port;
+  return normHost + ":" + Number(port);
 }
 
-export function createOverridesController({ apiFetch, showToast, onChanged, els }) {
+function isIP(host) {
+  return host.includes(":") || /^\d+\.\d+\.\d+\.\d+$/.test(host);
+}
+
+export function overrideTargets(rec) {
+  const { host } = splitTargetHostPort(rec.target);
+  const name = normalizeHost(rec.sni || rec.httpHost);
+  return isIP(host) && name && !isIP(name) && name !== normalizeHost(host)
+    ? [name, rec.target] : [rec.target];
+}
+
+export function findMatch(ruleMap, rec) {
+  if (!ruleMap.size) return null;
+  const { host, port } = splitTargetHostPort(rec.target);
+  for (const raw of [host, rec.sni, rec.httpHost]) {
+    const key = normalizeHost(raw);
+    if (!key) continue;
+    const exact = key.includes(":") ? "[" + key + "]:" + Number(port) : key + ":" + Number(port);
+    if (port && ruleMap.has(exact)) return { rule: ruleMap.get(exact), matchType: "exact" };
+    if (ruleMap.has(key)) return { rule: ruleMap.get(key), matchType: "host" };
+  }
+  return null;
+}
+
+export function createOverridesController({ apiFetch, showToast, onChanged }) {
+  const els = {
+    overridesCountBadge: document.getElementById("overridesCountBadge"),
+    clearOverridesBtn: document.getElementById("clearOverridesBtn"),
+    overridesChipsList: document.getElementById("overridesChipsList"),
+    overridesEmptyHint: document.getElementById("overridesEmptyHint"),
+  };
+
+
   let rules = [];
   let ruleMap = new Map();
   let busyTargets = new Set();
@@ -60,20 +110,6 @@ export function createOverridesController({ apiFetch, showToast, onChanged, els 
       if (!rule || !rule.target) continue;
       ruleMap.set(normalizeTargetKey(rule.target), rule);
     }
-  }
-
-  function findMatch(target) {
-    const exactKey = normalizeTargetKey(target);
-    if (!exactKey) return null;
-    if (ruleMap.has(exactKey)) {
-      return { rule: ruleMap.get(exactKey), matchType: "exact" };
-    }
-    const { host } = splitTargetHostPort(target);
-    const hostKey = normalizeHost(host);
-    if (hostKey && ruleMap.has(hostKey)) {
-      return { rule: ruleMap.get(hostKey), matchType: "host" };
-    }
-    return null;
   }
 
   function renderSettingsList() {
@@ -195,7 +231,7 @@ export function createOverridesController({ apiFetch, showToast, onChanged, els 
     }
   }
 
-  function createRowControls(rec, matched = findMatch(rec?.target)) {
+  function createRowControls(rec, matched = rec && findMatch(ruleMap, rec)) {
     const wrap = document.createElement("div");
     wrap.className = "ops-wrap";
 
@@ -231,29 +267,43 @@ export function createOverridesController({ apiFetch, showToast, onChanged, els 
       cancelBtn.dataset.action = "cancel";
       cancelBtn.dataset.target = rule.target;
 
-      wrap.appendChild(tag);
-      wrap.appendChild(cancelBtn);
+      wrap.classList.add("ops-stack");
+      const key = document.createElement("span");
+      key.className = "ops-key mono";
+      key.textContent = key.title = rule.target;
+      const row = document.createElement("div");
+      row.className = "ops-wrap";
+      row.append(tag, cancelBtn);
+      wrap.append(key, row);
       return wrap;
     }
 
-    const directBtn = document.createElement("button");
-    directBtn.type = "button";
-    directBtn.className = "op-btn direct";
-    directBtn.textContent = "强制直连";
-    directBtn.title = "将 " + rec.target + " 设为强制直连（跳过 200ms 窥探）";
-    directBtn.dataset.action = "Direct";
-    directBtn.dataset.target = rec.target;
-
-    const burpBtn = document.createElement("button");
-    burpBtn.type = "button";
-    burpBtn.className = "op-btn burp";
-    burpBtn.textContent = "强制进 Burp";
-    burpBtn.title = "将 " + rec.target + " 强制转发至 Burp（突破端口白名单）";
-    burpBtn.dataset.action = "Burp";
-    burpBtn.dataset.target = rec.target;
-
-    wrap.appendChild(directBtn);
-    wrap.appendChild(burpBtn);
+    const targets = overrideTargets(rec);
+    const dual = targets.length > 1;
+    if (dual) wrap.classList.add("ops-stack");
+    targets.forEach((target, i) => {
+      const row = document.createElement("div");
+      row.className = "ops-wrap";
+      if (dual) {
+        const label = document.createElement("span");
+        label.className = "ops-muted";
+        label.textContent = i ? "IP:端口" : "域名";
+        label.title = target;
+        row.append(label);
+      }
+      for (const [action, text] of [["Direct", "直连"], ["Burp", "进 Burp"]]) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "op-btn " + action.toLowerCase();
+        btn.textContent = (dual ? "" : "强制") + text;
+        btn.title = "将 " + target + " 设为强制" + text;
+        btn.setAttribute("aria-label", btn.title);
+        btn.dataset.action = action;
+        btn.dataset.target = target;
+        row.append(btn);
+      }
+      wrap.append(row);
+    });
     return wrap;
   }
 
@@ -266,7 +316,7 @@ export function createOverridesController({ apiFetch, showToast, onChanged, els 
     setOverride,
     deleteOverride,
     clearOverrides,
-    findMatch,
+    findMatch: rec => findMatch(ruleMap, rec),
     createRowControls,
     renderSettingsList,
     getRules: function () {

@@ -382,3 +382,56 @@ func TestRelayCancelBlockedWrites(t *testing.T) {
 		t.Fatal("blocked relay did not exit")
 	}
 }
+
+func TestFirstChunkRelay(t *testing.T) {
+	client, local := tcpPair(t)
+	remote, server := tcpPair(t)
+	inspected := make(chan []byte, 2)
+	done := make(chan error, 1)
+	var stats RelayStats
+	go func() {
+		var err error
+		stats, err = RelayWithStats(t.Context(), local, remote, nil, []byte("banner"), RelayOptions{
+			OnFirstChunk: func(b []byte) { inspected <- b },
+		})
+		done <- err
+	}()
+	// Server-first traffic must flow without any read from the client.
+	banner := make([]byte, 6)
+	if _, err := io.ReadFull(client, banner); err != nil || string(banner) != "banner" {
+		t.Fatalf("banner: %q %v", banner, err)
+	}
+	client.Write([]byte("P"))
+	var first []byte
+	select {
+	case first = <-inspected:
+	case <-time.After(time.Second):
+		t.Fatal("waited for a second read")
+	}
+	client.Write([]byte("ING"))
+	client.CloseWrite()
+	data, err := io.ReadAll(server)
+	if err != nil || string(data) != "PING" {
+		t.Fatal(string(data), err)
+	}
+	server.CloseWrite()
+	if err = <-done; err != nil || stats.BytesUp != 4 || stats.BytesDown != 6 || string(first) != "P" || len(inspected) != 0 {
+		t.Fatalf("first=%q stats=%+v err=%v", first, stats, err)
+	}
+}
+
+func TestDialBurpFailureClosesTunnel(t *testing.T) {
+	upstream, server := tcpPair(t)
+	f := New(Config{DialContext: func(context.Context, string, string) (net.Conn, error) { return upstream, nil }})
+	go func() {
+		http.ReadRequest(bufio.NewReader(server))
+		io.WriteString(server, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+	}()
+	conn, b, err := f.DialBurpConnect(t.Context(), f.BurpAddr(), "example.test:443")
+	if err == nil || conn != nil || b != nil {
+		t.Fatal(conn, b, err)
+	}
+	if _, err := server.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+}

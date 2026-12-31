@@ -8,17 +8,19 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/textproto"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"cs-burp-router/internal/netutil"
+	"cs-burp-router/internal/policy"
 )
 
 const (
 	// DefaultBurpAddr 是本地 Burp Suite 代理默认监听地址。
-	DefaultBurpAddr = "127.0.0.1:8080"
+	DefaultBurpAddr = policy.DefaultBurpAddr
 	// DefaultDialTimeout 是连接目标或 Burp 的默认拨号超时。
 	DefaultDialTimeout = 10 * time.Second
 	// DefaultHandshakeTimeout 是与 Burp 建立 HTTP CONNECT 隧道的默认握手超时。
@@ -41,8 +43,7 @@ type Config struct {
 
 // Forwarder 提供 Direct 直连和 Burp HTTP CONNECT 隧道两种双向透传通道。
 type Forwarder struct {
-	mu               sync.RWMutex
-	burpAddr         string
+	policy           *policy.Store
 	dialTimeout      time.Duration
 	handshakeTimeout time.Duration
 	dialContext      DialFunc
@@ -50,9 +51,9 @@ type Forwarder struct {
 
 // New 根据配置创建并发安全的 Forwarder。
 func New(cfg Config) *Forwarder {
-	burpAddr := cfg.BurpAddr
-	if burpAddr == "" {
-		burpAddr = DefaultBurpAddr
+	store := policy.New()
+	if cfg.BurpAddr != "" {
+		_, _ = store.Update(policy.Update{BurpAddr: &cfg.BurpAddr})
 	}
 	dialTimeout := cfg.DialTimeout
 	if dialTimeout <= 0 {
@@ -69,7 +70,7 @@ func New(cfg Config) *Forwarder {
 	}
 
 	return &Forwarder{
-		burpAddr:         burpAddr,
+		policy:           store,
 		dialTimeout:      dialTimeout,
 		handshakeTimeout: handshakeTimeout,
 		dialContext:      dialFn,
@@ -83,17 +84,12 @@ func NewDefault() *Forwarder {
 
 // BurpAddr 获取当前配置的 Burp 代理地址（并发安全）。
 func (f *Forwarder) BurpAddr() string {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	return f.burpAddr
+	return f.policy.Snapshot().BurpAddr
 }
 
-// SetBurpAddr 动态修改 Burp 代理地址（并发安全）。
-func (f *Forwarder) SetBurpAddr(addr string) {
-	f.mu.Lock()
-	f.burpAddr = addr
-	f.mu.Unlock()
-}
+// UsePolicy binds the shared store during server construction, before serving.
+func (f *Forwarder) UsePolicy(store *policy.Store) { f.policy = store }
+func (f *Forwarder) SetBurpAddr(addr string)       { _, _ = f.policy.Update(policy.Update{BurpAddr: &addr}) }
 
 // Direct 直接与目标 host:port 建立 TCP 连接，先写入 Peek 缓冲字节后双向透传。
 func (f *Forwarder) Direct(ctx context.Context, clientConn net.Conn, targetAddr string, peeked []byte) error {
@@ -133,85 +129,67 @@ func (f *Forwarder) BurpAt(ctx context.Context, clientConn net.Conn, burpAddr, t
 
 // BurpAtWithStats 只统计隧道内流量，不计入 CONNECT 握手报文。
 func (f *Forwarder) BurpAtWithStats(ctx context.Context, clientConn net.Conn, burpAddr, targetAddr string, peeked []byte) (RelayStats, error) {
-	if err := ValidateTargetAddr(targetAddr); err != nil {
+	conn, buf, err := f.DialBurpConnect(ctx, burpAddr, targetAddr)
+	if err != nil {
 		_ = clientConn.Close()
 		return RelayStats{}, err
 	}
+	return RelayWithStats(ctx, clientConn, conn, peeked, buf, RelayOptions{})
+}
+
+// DialBurpConnect returns an established tunnel and any bytes already read
+// after the CONNECT response. The caller owns the connection on success.
+func (f *Forwarder) DialBurpConnect(ctx context.Context, burpAddr, targetAddr string) (conn net.Conn, buffered []byte, err error) {
+	if err := ValidateTargetAddr(targetAddr); err != nil {
+		return nil, nil, err
+	}
 	burpConn, err := f.dialContext(ctx, "tcp", burpAddr)
 	if err != nil {
-		_ = clientConn.Close()
-		return RelayStats{}, fmt.Errorf("dial burp %s: %w", burpAddr, err)
+		return nil, nil, fmt.Errorf("dial burp %s: %w", burpAddr, err)
 	}
-	defer burpConn.Close()
+	defer func() {
+		if err != nil {
+			_ = burpConn.Close()
+		}
+	}()
 	stopClosing := context.AfterFunc(ctx, func() { _ = burpConn.Close() })
 	defer stopClosing()
 
 	if err := burpConn.SetDeadline(time.Now().Add(f.handshakeTimeout)); err != nil {
-		_ = clientConn.Close()
-		return RelayStats{}, fmt.Errorf("set burp handshake deadline: %w", err)
+		return nil, nil, fmt.Errorf("set burp handshake deadline: %w", err)
 	}
 
 	connectReqRaw := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", targetAddr, targetAddr)
 	if _, err := writeAll(burpConn, []byte(connectReqRaw)); err != nil {
-		_ = clientConn.Close()
-		return RelayStats{}, fmt.Errorf("send CONNECT %s to burp %s: %w", targetAddr, burpAddr, err)
+		return nil, nil, fmt.Errorf("send CONNECT %s to burp %s: %w", targetAddr, burpAddr, err)
 	}
 
 	br := bufio.NewReader(io.LimitReader(burpConn, maxConnectResponseHeaderBytes))
 	if err := readConnectResponse(br); err != nil {
-		_ = clientConn.Close()
 		if ctx.Err() != nil {
-			return RelayStats{}, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
-		return RelayStats{}, fmt.Errorf("CONNECT %s via burp %s: %w", targetAddr, burpAddr, err)
+		return nil, nil, fmt.Errorf("CONNECT %s via burp %s: %w", targetAddr, burpAddr, err)
 	}
 
 	if err := burpConn.SetDeadline(time.Time{}); err != nil {
-		_ = clientConn.Close()
-		return RelayStats{}, fmt.Errorf("clear burp handshake deadline: %w", err)
+		return nil, nil, fmt.Errorf("clear burp handshake deadline: %w", err)
 	}
 
 	var burpBuffered []byte
 	if n := br.Buffered(); n > 0 {
 		burpBuffered = make([]byte, n)
 		if _, err := io.ReadFull(br, burpBuffered); err != nil {
-			_ = clientConn.Close()
-			return RelayStats{}, fmt.Errorf("drain burp buffered tunnel bytes: %w", err)
+			return nil, nil, fmt.Errorf("drain burp buffered tunnel bytes: %w", err)
 		}
 	}
 
-	stopClosing()
-	return RelayWithStats(ctx, clientConn, burpConn, peeked, burpBuffered, RelayOptions{})
+	return burpConn, burpBuffered, nil
 }
 
 // ValidateTargetAddr 检查可作为 CONNECT authority 和 TCP 目标的地址。
 func ValidateTargetAddr(addr string) error {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || addr != net.JoinHostPort(host, port) {
-		return errors.New("invalid target address")
-	}
-	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-		return errors.New("invalid target port")
-	}
-	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
-		return nil
-	}
-	host = strings.TrimSuffix(host, ".")
-	if len(host) > 253 {
-		return errors.New("invalid target host")
-	}
-	for _, label := range strings.Split(host, ".") {
-		if len(label) == 0 || len(label) > 63 {
-			return errors.New("invalid target host")
-		}
-		for i := range len(label) {
-			c := label[i]
-			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
-				return errors.New("invalid target host")
-			}
-		}
-	}
-	return nil
+	return netutil.ValidateConnectTarget(addr)
 }
 
 func readConnectResponse(br *bufio.Reader) error {
@@ -266,6 +244,8 @@ type RelayStats struct {
 // RelayOptions 控制半关闭后的排空时限，零值采用默认值。
 type RelayOptions struct {
 	HalfCloseTimeout time.Duration
+	// OnFirstChunk runs once in the upload pump when no client bytes were peeked.
+	OnFirstChunk func([]byte)
 }
 
 var relayBufPool = sync.Pool{
@@ -294,14 +274,24 @@ func RelayWithStats(ctx context.Context, clientConn, upstreamConn net.Conn, clie
 	defer closeBoth()
 
 	done := make(chan error, 2)
-	pump := func(dst, src net.Conn, peeked []byte, total *int64) {
+	pump := func(dst, src net.Conn, peeked []byte, total *int64, inspect func([]byte)) {
 		n, err := writeAll(dst, peeked)
 		*total = int64(n)
 		if err == nil {
 			buf := relayBufPool.Get().(*[32 << 10]byte)
 			// 隐藏 TCPConn 的 WriterTo / ReaderFrom，避免跳过池化缓冲区。
 			var copied int64
-			copied, err = io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, buf[:])
+			if inspect != nil && len(peeked) == 0 {
+				sniffer := firstChunkSniffer{src, inspect}
+				copied, err = sniffer.copyFirst(dst, buf[:])
+			}
+			if err == nil {
+				var rest int64
+				rest, err = io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, buf[:])
+				copied += rest
+			} else if errors.Is(err, io.EOF) {
+				err = nil
+			}
 			relayBufPool.Put(buf)
 			*total += copied
 		}
@@ -318,8 +308,8 @@ func RelayWithStats(ctx context.Context, clientConn, upstreamConn net.Conn, clie
 	}
 
 	var stats RelayStats
-	go pump(upstreamConn, clientConn, clientPeeked, &stats.BytesUp)
-	go pump(clientConn, upstreamConn, upstreamPeeked, &stats.BytesDown)
+	go pump(upstreamConn, clientConn, clientPeeked, &stats.BytesUp, opts.OnFirstChunk)
+	go pump(clientConn, upstreamConn, upstreamPeeked, &stats.BytesDown, nil)
 	err := firstRelayError(<-done, <-done)
 	stats.Duration = time.Since(start)
 	if ctx.Err() != nil {

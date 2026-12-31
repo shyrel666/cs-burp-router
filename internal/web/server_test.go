@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -30,6 +31,7 @@ import (
 	"cs-burp-router/internal/cert"
 	"cs-burp-router/internal/detector"
 	"cs-burp-router/internal/forwarder"
+	"cs-burp-router/internal/policy"
 	"cs-burp-router/internal/socks5"
 	"cs-burp-router/internal/tracker"
 )
@@ -129,7 +131,23 @@ func TestOfflineEmbeddedAssetsHaveNoExternalLinks(t *testing.T) {
 	defer ts.Close()
 	defer srv.Close()
 
-	paths := []string{"/", "/static/style.css", "/static/app.js", "/static/overrides.js", "/static/processes.js"}
+	paths := []string{"/", "/static/style.css"}
+	assets, err := embeddedAssets.ReadDir("static")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range assets {
+		name := entry.Name()
+		if strings.Contains(name, ".test.") || strings.HasSuffix(name, ".mjs") || entry.IsDir() {
+			t.Fatalf("unexpected embedded asset %q", name)
+		}
+		if strings.HasSuffix(name, ".js") {
+			paths = append(paths, "/static/"+name)
+		}
+	}
+	if _, err := embeddedAssets.ReadFile("js_test/frontend.test.mjs"); err == nil {
+		t.Fatal("embedded JS test")
+	}
 	for _, p := range paths {
 		resp, err := http.Get(ts.URL + p)
 		if err != nil {
@@ -706,8 +724,10 @@ func TestBridgeAPIEndpoints(t *testing.T) {
 	})
 	defer mgr.Stop()
 
+	path := filepath.Join(t.TempDir(), policy.DefaultFilename)
 	srv := NewServer(Config{
 		Bridge: mgr,
+		Policy: policy.Open(path, policy.Defaults()),
 		ProcessDetailLister: func(ctx context.Context) ([]bridge.ProcessInfo, error) {
 			return []bridge.ProcessInfo{
 				{Name: "apifox.exe", Description: "Apifox", HasWindow: true, WindowTitle: "Apifox"},
@@ -788,6 +808,10 @@ func TestBridgeAPIEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST /api/bridge/start: %v", err)
 	}
+	saved, saveErr := policy.Load(path)
+	if saveErr != nil || len(saved.Bridge.Processes) != 2 || saved.Bridge.TargetDomains != "" {
+		t.Fatalf("saved bridge=%+v err=%v", saved.Bridge, saveErr)
+	}
 	var runningSt bridge.StatusSnapshot
 	_ = json.NewDecoder(startResp.Body).Decode(&runningSt)
 	_ = startResp.Body.Close()
@@ -839,18 +863,18 @@ func (s *webMemCertStore) Inspect(fp string) (bool, []string, int, error) {
 	if err != nil {
 		return false, nil, 0, nil
 	}
-	if fp != "" && strings.EqualFold(parsed.FingerprintSHA1, fp) {
+	if fp != "" && strings.EqualFold(parsed.FingerprintSHA256, fp) {
 		return true, []string{"LocalMachine"}, 1, nil
 	}
 	return false, nil, 1, nil
 }
 
-func (s *webMemCertStore) InstallRootCA(rawDER []byte, preferMachine bool) (string, error) {
+func (s *webMemCertStore) InstallRootCA(rawDER []byte, preferMachine bool) (string, string, error) {
 	s.installedDER = append([]byte(nil), rawDER...)
 	if preferMachine {
-		return "LocalMachine", nil
+		return "LocalMachine", "", nil
 	}
-	return "CurrentUser", nil
+	return "CurrentUser", "", nil
 }
 
 func (s *webMemCertStore) RemoveBurpCAs(fp string, isAdmin bool) (int, string, error) {
@@ -1234,7 +1258,7 @@ func TestDeleteOverridesQuery(t *testing.T) {
 			srv := NewServer(Config{})
 			t.Cleanup(func() { _ = srv.Close() })
 			for _, target := range []string{"first.example:443", "second.example:443"} {
-				if _, err := srv.standaloneOverrides.Set(target, socks5.ActionDirect); err != nil {
+				if _, err := srv.policy.SetOverride(target, socks5.ActionDirect); err != nil {
 					t.Fatalf("set override for %s: %v", target, err)
 				}
 			}
@@ -1245,7 +1269,7 @@ func TestDeleteOverridesQuery(t *testing.T) {
 			if resp.Code != tt.wantCode {
 				t.Errorf("status = %d, want %d (body %s)", resp.Code, tt.wantCode, resp.Body)
 			}
-			if rules := srv.listOverrides(); len(rules) != tt.wantCount {
+			if rules := srv.policy.Snapshot().SortedRules; len(rules) != tt.wantCount {
 				t.Errorf("remaining rules = %+v, want %d rules", rules, tt.wantCount)
 			}
 		})
@@ -1541,5 +1565,83 @@ func TestSNIBareIPOverrideEndToEnd(t *testing.T) {
 	recs := tr.List()
 	if len(recs) < 2 || !recs[0].Pinned || recs[0].Action != tracker.ActionDirect {
 		t.Fatalf("expected latest record Pinned=true Action=Direct, got %+v", recs[0])
+	}
+}
+
+func TestSharedPolicy(t *testing.T) {
+	socks := socks5.NewServer(socks5.Config{})
+	defer socks.Close()
+	srv := NewServer(Config{SocksServer: socks})
+	defer srv.Close()
+	if srv.policy != socks.Policy() {
+		t.Fatal("independent routing stores")
+	}
+	socks.Forwarder().SetBurpAddr("LOCALHOST.:8081")
+	if srv.burpAddr() != "localhost:8081" || testing.AllocsPerRun(100, func() { _ = srv.burpAddr() }) != 0 {
+		t.Fatal("Burp address lookup")
+	}
+	socks.Detector().SetDirectPorts([]uint16{81})
+	if _, ok := srv.policy.Snapshot().DirectPorts[81]; !ok {
+		t.Fatal("port not propagated")
+	}
+}
+
+func TestHealthProbeCache(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	addr := ln.Addr().String()
+	srv := NewServer(Config{Forwarder: forwarder.New(forwarder.Config{BurpAddr: addr})})
+	base := startDashboard(t, srv)
+	client := dashboardClient(t, srv, base)
+	check := func(want bool) {
+		t.Helper()
+		resp, err := client.Get(base + "/api/health")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var got healthResponse
+		if err = json.NewDecoder(resp.Body).Decode(&got); err != nil || resp.StatusCode != 200 || got.BurpAddr != addr || got.Reachable != want {
+			t.Fatalf("%+v %v", got, err)
+		}
+	}
+	check(true)
+	ln.Close()
+	check(true)
+	srv.health.mu.Lock()
+	srv.health.expires = time.Time{}
+	srv.health.mu.Unlock()
+	check(false)
+	next, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	addr = next.Addr().String()
+	srv.policy.Update(policy.Update{BurpAddr: &addr})
+	check(true)
+}
+
+func TestFailedSavePreservesPreviousPolicy(t *testing.T) {
+	store := policy.Open(t.TempDir(), policy.Defaults()) // Cannot rename a file onto a directory.
+	srv := NewServer(Config{Policy: store})
+	defer srv.Close()
+	before := store.Snapshot()
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", "/api/config", `{"burpAddr":"127.0.0.1:8082"}`},
+		{"POST", "/api/overrides", `{"target":"test","action":"Burp"}`},
+		{"DELETE", "/api/overrides", ""},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Host = srv.Addr()
+		req.Header.Set("Authorization", "Bearer "+srv.sessionToken)
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		if w.Code != 500 || store.Snapshot() != before {
+			t.Fatalf("%s status=%d %s", tc.path, w.Code, w.Body)
+		}
 	}
 }

@@ -13,14 +13,14 @@ func NewSystemStore() Store {
 	return noopStore{}
 }
 
-func (noopStore) Inspect(fingerprintSHA1 string) (bool, []string, int, error) {
+func (noopStore) Inspect(fingerprintSHA256 string) (bool, []string, int, error) {
 	return false, nil, 0, nil
 }
 
-func (noopStore) InstallRootCA(rawDER []byte, preferMachine bool) (string, error) {
-	return "", errUnsupportedOS
+func (noopStore) InstallRootCA(rawDER []byte, preferMachine bool) (string, string, error) {
+	return "", "", errUnsupportedOS
 }
 
-func (noopStore) RemoveBurpCAs(fingerprintSHA1 string, isAdmin bool) (int, string, error) {
+func (noopStore) RemoveBurpCAs(fingerprintSHA256 string, isAdmin bool) (int, string, error) {
 	return 0, "", errUnsupportedOS
 }

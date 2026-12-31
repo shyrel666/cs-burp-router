@@ -48,10 +48,12 @@ try {
     }
 
     Write-Host "==> [1/6] Generating embedded Windows PE resources (.syso)..." -ForegroundColor Cyan
-    $SysoPath = Join-Path $RepoRoot "cmd\router\rsrc_windows_amd64.syso"
+    $Version = (Get-Content -LiteralPath (Join-Path $RepoRoot "packaging\version.txt") -Raw -Encoding UTF8).Trim()
+    if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw "Invalid packaging/version.txt" }
+    $SysoPath = Join-Path $RepoRoot "cmd\router\rsrc\rsrc_windows_amd64.syso"
     $ManifestPath = Join-Path $RepoRoot "packaging\cs-burp-router.exe.manifest"
     $IconPath = Join-Path $RepoRoot "packaging\cs-burp-router.ico"
-    go run ./cmd/genrsrc -manifest $ManifestPath -icon $IconPath -out $SysoPath -version "1.1.0.0"
+    go run ./cmd/genrsrc -manifest $ManifestPath -icon $IconPath -out $SysoPath -version $Version
     if ($LASTEXITCODE -ne 0) {
         throw "genrsrc failed with exit code $LASTEXITCODE"
     }
@@ -86,7 +88,7 @@ try {
         $env:CGO_ENABLED = "0"
         $StageExe = Join-Path $StagePkgDir "cs-burp-router.exe"
         # 保留标准符号表（不使用 -s -w），降低杀毒软件启发式引擎对无符号 Go 程序的静态误报率
-        go build -trimpath -o $StageExe ./cmd/router
+        go build -trimpath -ldflags "-X main.version=$Version" -o $StageExe ./cmd/router
         if ($LASTEXITCODE -ne 0) {
             throw "go build failed with exit code $LASTEXITCODE"
         }
@@ -96,6 +98,14 @@ try {
         $env:GOARCH = $PrevGOARCH
         $env:CGO_ENABLED = $PrevCGO
     }
+
+    $PE = (Get-Item -LiteralPath $StageExe).VersionInfo
+    if ($PE.FileVersion -cne $Version -or $PE.ProductVersion -cne $Version) {
+        throw "PE version mismatch, expected $Version"
+    }
+    $Manifest = (Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8).Replace("{{VERSION}}", $Version)
+    $BinaryText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($StageExe))
+    if (-not $BinaryText.Contains($Manifest)) { throw "Embedded manifest mismatch" }
 
     Write-Host "==> [5/6] Assembling portable package (manifest embedded in .exe)..." -ForegroundColor Cyan
     Copy-Item -LiteralPath (Join-Path $RepoRoot "packaging\使用说明.txt") -Destination (Join-Path $StagePkgDir "使用说明.txt")
@@ -146,6 +156,9 @@ try {
         $Hash.Dispose()
         $Archive.Dispose()
     }
+
+    $ZipHash = (Get-FileHash -LiteralPath $StageZip -Algorithm SHA256).Hash
+    Write-Host "  Verified $($StageFiles.Count) ZIP entries, SHA-256 $ZipHash"
 
     $Outputs = @(
         @{

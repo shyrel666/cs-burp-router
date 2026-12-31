@@ -52,9 +52,9 @@ type ParsedCA struct {
 
 // Store 抽象系统受信任根证书存储区的查询、安装与卸载能力。
 type Store interface {
-	Inspect(fingerprintSHA1 string) (installed bool, scopes []string, portSwiggerCount int, err error)
-	InstallRootCA(rawDER []byte, preferMachine bool) (scope string, err error)
-	RemoveBurpCAs(fingerprintSHA1 string, isAdmin bool) (removed int, warning string, err error)
+	Inspect(fingerprintSHA256 string) (installed bool, scopes []string, portSwiggerCount int, err error)
+	InstallRootCA(rawDER []byte, preferMachine bool) (scope, warning string, err error)
+	RemoveBurpCAs(fingerprintSHA256 string, isAdmin bool) (removed int, warning string, err error)
 }
 
 // Status 表示当前 Burp 根证书的在线可达性与本机安装状态快照。
@@ -148,7 +148,7 @@ func (m *Manager) statusForCA(burpAddr string, ca *ParsedCA, fetchErr error, isA
 		out.Fingerprint = ca.FingerprintSHA1
 		out.FingerprintSHA256 = ca.FingerprintSHA256
 		out.NotAfter = ca.NotAfter.Format("2006-01-02")
-		fp = ca.FingerprintSHA1
+		fp = ca.FingerprintSHA256
 	} else if fetchErr != nil {
 		out.ReachError = fetchErr.Error()
 	}
@@ -196,7 +196,7 @@ func (m *Manager) install(ctx context.Context, burpAddr, fingerprintSHA256 strin
 		return ActionResponse{}, err
 	}
 	isAdmin := m.adminChecker()
-	scope, err := m.store.InstallRootCA(ca.RawDER, isAdmin)
+	scope, warning, err := m.store.InstallRootCA(ca.RawDER, isAdmin)
 	if err != nil {
 		return ActionResponse{}, fmt.Errorf("写入系统受信任根证书库失败: %w", err)
 	}
@@ -204,6 +204,7 @@ func (m *Manager) install(ctx context.Context, burpAddr, fingerprintSHA256 strin
 	res := ActionResponse{
 		Status:      m.statusForCA(burpAddr, ca, nil, isAdmin),
 		ActionScope: scope,
+		Warning:     warning,
 	}
 	if !res.Installed {
 		if res.StoreError != "" {
@@ -219,7 +220,7 @@ func (m *Manager) Uninstall(ctx context.Context, burpAddr string) (ActionRespons
 	ca, fetchErr := m.FetchCA(ctx, burpAddr)
 	fp := ""
 	if ca != nil {
-		fp = ca.FingerprintSHA1
+		fp = ca.FingerprintSHA256
 	}
 
 	m.actionMu.Lock()
@@ -250,22 +251,28 @@ func (m *Manager) FetchCA(ctx context.Context, burpAddr string) (*ParsedCA, erro
 		return nil, errors.New("Burp 地址为空")
 	}
 
-	fetchCtx, cancel := context.WithTimeout(ctx, m.fetchTimeout)
-	defer cancel()
-
-	// 兼容开启或未开启隐形代理的 Burp Listener 以及标准 HTTP 服务
-	rawBody, err := m.tryDownloadCert(fetchCtx, addr, "/cert")
-	if err != nil {
-		if altBody, altErr := m.tryDownloadCert(fetchCtx, addr, "http://burp/cert"); altErr == nil {
-			rawBody = altBody
-			err = nil
+	var lastErr error
+	for i, uri := range []string{"/cert", "http://burp/cert"} {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
+		budget := m.fetchTimeout / 2
+		if deadline, ok := ctx.Deadline(); ok && i == 0 {
+			budget = min(budget, time.Until(deadline)/2)
+		}
+		attempt, cancel := context.WithTimeout(ctx, budget)
+		body, err := m.tryDownloadCert(attempt, addr, uri)
+		cancel()
+		if err == nil {
+			var ca *ParsedCA
+			ca, err = ParseAndValidateCA(body)
+			if err == nil {
+				return ca, nil
+			}
+		}
+		lastErr = err
 	}
-	if err != nil {
-		return nil, err
-	}
-
-	return ParseAndValidateCA(rawBody)
+	return nil, lastErr
 }
 
 func (m *Manager) tryDownloadCert(ctx context.Context, burpAddr, requestURI string) ([]byte, error) {
@@ -274,6 +281,8 @@ func (m *Manager) tryDownloadCert(ctx context.Context, burpAddr, requestURI stri
 		return nil, fmt.Errorf("连接 %s 失败 (%v)", burpAddr, err)
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
